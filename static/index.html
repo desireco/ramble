@@ -197,7 +197,7 @@ function nodeToMd(n) {
     case "UL": case "OL":
       return Array.from(n.children).map(li => "- " + nodeToMd(li).trim())
         .join("\n") + "\n";
-    case "P": case "DIV": return kids() + "\n";
+    case "P": case "DIV": return kids() + "\n\n";   // true md paragraph break
     default: return kids();
   }
 }

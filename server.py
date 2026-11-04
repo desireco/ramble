@@ -162,6 +162,44 @@ def vocab():
     return data
 
 
+def play_sound(name):
+    """Synthesized UI chimes, generated once at startup, played via paplay.
+    Server-side on purpose: browser autoplay policy silences page audio
+    until a gesture, and Done/Polish feedback must never be flaky."""
+    path = SOUNDS.get(name)
+    if path:
+        subprocess.Popen(["paplay", path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _make_sound(name, segments):
+    import wave, struct, math
+    rate = 22050
+    frames = bytearray()
+    for freq, ms in segments:
+        n = int(rate * ms / 1000)
+        fade_in = max(1, int(rate * 0.008))
+        fade_out = max(1, int(rate * 0.03))
+        for i in range(n):
+            env = min(1.0, i / fade_in, (n - i) / fade_out)
+            frames += struct.pack(
+                "<h", int(11000 * env * math.sin(2 * math.pi * freq * i / rate)))
+    path = f"/tmp/ramble_{name}.wav"
+    with wave.open(path, "w") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+    return path
+
+
+SOUNDS = {
+    "open": _make_sound("open", [(660, 150)]),
+    "polish": _make_sound("polish", [(520, 110), (780, 150)]),
+    "done": _make_sound("done", [(780, 110), (1040, 180)]),
+}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -193,6 +231,10 @@ class Handler(BaseHTTPRequestHandler):
                 "opencode": opencode_health(),
                 "model": hex_model(),
             })
+        elif self.path.startswith("/api/sound"):
+            # audible feedback: n=open|polish|done (server-side paplay)
+            play_sound(self.path.split("n=")[-1].split("&")[0])
+            self._send(200, {"ok": True})
         elif self.path == "/api/vocab":
             self._send(200, {"entries": vocab()})
         else:
@@ -311,6 +353,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True})
             except Exception as e:
                 self._err(502, f"resize-failed: {e}")
+        elif self.path == "/api/sound":
+            # audible feedback: n=open|polish|done (server-side paplay)
+            name = self.path.split("n=")[-1].split("&")[0]
+            play_sound(name)
+            self._send(200, {"ok": True})
         elif self.path == "/api/log":
             # client-side beacon: page errors + click trail, lands in server.log
             try:

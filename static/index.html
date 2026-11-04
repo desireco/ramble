@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ramble</title>
+<style>
+  :root {
+    --bg: #1e1e2e; --panel: #181825; --text: #cdd6f4; --dim: #7f849c;
+    --accent: #89b4fa; --rec: #f38ba8; --ok: #a6e3a1; --border: #313244;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; padding: 10px; gap: 8px; }
+  #top { display: flex; align-items: center; gap: 10px; }
+  #words { color: var(--dim); font-size: 11px; flex: 1; text-align: left; }
+  #wave { width: 130px; height: 30px; flex: none; border-radius: 6px;
+    background: var(--panel); border: 1px solid var(--border); }
+  #status { color: var(--dim); font-size: 11px; flex: 1; text-align: right;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status.err { color: var(--rec); }
+
+  /* ---------- editor ------------------------------------------------------ */
+  #editWrap { position: relative; flex: 1; display: flex; min-height: 0; }
+  #editor { flex: 1; overflow-y: auto; min-height: 0; background: var(--panel);
+    color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 16px; outline: none; cursor: text;
+    font: 15px/1.6 ui-monospace, monospace; caret-color: var(--accent);
+    white-space: pre-wrap; word-break: break-word; }
+  #editor:focus { border-color: var(--accent); }
+  #editor p { margin: 0 0 6px; }
+  #editor ul { margin: 4px 0 8px; padding-left: 22px; }
+  #editor li { margin: 2px 0; }
+  #editor li::marker { color: var(--accent); }
+  #editor strong { color: #f5c2e7; font-weight: 700; }
+  #editor em { color: #f9e2af; }
+  #editor code { background: #11111b; border: 1px solid var(--border);
+    border-radius: 4px; padding: 0 4px; color: var(--ok); }
+  #editor::selection, #editor *::selection { background: rgba(137,180,250,.32); }
+  /* scrollbar: slim and in-palette, not a jarring system strip */
+  #editor::-webkit-scrollbar { width: 10px; }
+  #editor::-webkit-scrollbar-track { background: transparent; }
+  #editor::-webkit-scrollbar-thumb { background: var(--border);
+    border-radius: 5px; border: 2px solid var(--panel); }
+  #editor::-webkit-scrollbar-thumb:hover { background: var(--dim); }
+  #editor:empty::before { content: attr(data-ph); color: var(--dim); }
+  #scan {
+    position: absolute; left: 6px; right: 6px; height: 3px; top: 0;
+    pointer-events: none; border-radius: 2px;
+    background: linear-gradient(90deg, transparent, #89b4fa, #f5c2e7, transparent);
+    box-shadow: 0 0 12px 3px rgba(137,180,250,.35);
+    animation: scan 1.1s ease-in-out infinite alternate;
+  }
+  @keyframes scan { from { top: 4px; } to { top: calc(100% - 7px); } }
+
+  /* ---------- command row ------------------------------------------------- */
+  #bottom { display: flex; gap: 8px; align-items: center; }
+  button { background: var(--panel); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 7px 16px;
+    font: inherit; cursor: pointer; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  .spacer { flex: 1; }
+  #revertBtn { padding: 7px 10px; font-size: 15px; }
+
+  /* rec: quiet dot button — red dot when armed, pulsing when live */
+  #recBtn { width: 34px; height: 34px; border-radius: 50%; padding: 0;
+    background: transparent; border: 1.5px solid var(--border);
+    display: flex; align-items: center; justify-content: center; }
+  #recBtn::after { content: ""; width: 12px; height: 12px; border-radius: 50%;
+    background: var(--rec); transition: background 150ms; }
+  #recBtn:hover { border-color: var(--rec); }
+  #recBtn:active { transform: scale(0.92); }
+  #recBtn.recording { border-color: var(--rec); }
+  #recBtn.recording::after { animation: dotpulse 1.4s ease-out infinite; }
+  @keyframes dotpulse {
+    0%   { box-shadow: 0 0 0 0 rgba(243,139,168,.55); }
+    70%  { box-shadow: 0 0 0 10px rgba(243,139,168,0); }
+    100% { box-shadow: 0 0 0 0 rgba(243,139,168,0); }
+  }
+</style>
+</head>
+<body>
+  <div id="top">
+    <div id="words">0 words</div>
+    <canvas id="wave" width="260" height="60"></canvas>
+    <div id="status">status check…</div>
+  </div>
+  <div id="editWrap">
+    <div id="editor" contenteditable="true" spellcheck="false"
+      data-ph="Talk — text appears here…"></div>
+    <div id="scan" hidden></div>
+  </div>
+  <div id="bottom">
+    <button id="polishBtn" title="AI cleans up the text — same words, clearer (Alt+P)">Polish</button>
+    <button id="revertBtn" hidden title="Undo the last Polish">↺</button>
+    <div class="spacer"></div>
+    <button id="recBtn" title="Record / pause (also Esc)"></button>
+    <div class="spacer"></div>
+    <button id="clearBtn" title="Erase everything (Alt+X)">Clear</button>
+    <button id="copyBtn" title="Copy to clipboard, paste into your last app, and close (Ctrl+Enter)">Done</button>
+  </div>
+
+<script>
+"use strict";
+/* ============================================================================
+   RAMBLE — voice-narration overlay. Architecture (read this first):
+
+   1. THE DOM IS THE DOCUMENT. The contenteditable editor is the only live
+      state. `rawMd` is a markdown *projection* of it, recomputed after every
+      mutation (one direction: DOM → md). Markdown → DOM happens ONLY in
+      replaceDoc(), used by deliberate whole-document actions: Polish, List,
+      Revert, Clear. Dictation never re-renders — it appends DOM nodes, so
+      nothing the user sees can jump.
+
+   2. CARET POLICY (single owner, one state): the caret ALWAYS rides the
+      tail. Dictation appends at the end; every typewriter tick and every
+      insert re-pins the caret to the newest text and scrolls it into view.
+      No pinning, no restore, no exceptions — predictable beats clever.
+      (AI passes also end caret-at-end.)
+
+   3. GENERATIONS. Any whole-document replacement bumps `docGen`. In-flight
+      typewriter animations capture the gen at start and abort silently if it
+      changed — stale intervals can never write into (or read from) a replaced
+      document. `waitForDoc()` lets Copy/Polish await queue + animations.
+
+   4. THE QUEUE. Transcription results carry a reserved slot in `resultQueue`
+      and are applied strictly in order. One writer (insertChunk) at a time.
+   ==========================================================================*/
+const $ = id => document.getElementById(id);
+const editor = $("editor"), statusEl = $("status"), wordsEl = $("words");
+const recBtn = $("recBtn"), polishBtn = $("polishBtn"), revertBtn = $("revertBtn");
+const clearBtn = $("clearBtn"), copyBtn = $("copyBtn");
+const waveCv = $("wave"), waveCtx = waveCv.getContext("2d");
+
+/* ================= diagnostics: nothing fails silently =================== */
+function report(msg) {
+  try { navigator.sendBeacon("/api/log", JSON.stringify({ msg })); } catch {}
+}
+window.addEventListener("error", e =>
+  report(`ERROR ${e.message} @${e.filename}:${e.lineno}:${e.colno}`));
+window.addEventListener("unhandledrejection", e =>
+  report(`REJECT ${e.reason}`));
+
+/* ================= markdown projection =================================== */
+let rawMd = "";                       // markdown projection of the DOM
+let docGen = 0;                       // bumped by replaceDoc()
+let animating = 0;                    // in-flight typewriter reveals
+let shortStash = "";                  // tiny fragment awaiting the next chunk
+
+const escHtml = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                      .replace(/>/g, "&gt;");
+function inlineMd(s) {
+  return escHtml(s)
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+function mdToHtml(md) {
+  const out = [];
+  let list = false, para = [];
+  const flushPara = () => {
+    if (para.length) { out.push("<p>" + para.map(inlineMd).join("<br>") + "</p>"); para = []; }
+  };
+  for (const line of md.split("\n")) {
+    if (/^\s*-\s+/.test(line)) {
+      flushPara();
+      if (!list) { out.push("<ul>"); list = true; }
+      out.push("<li>" + inlineMd(line.replace(/^\s*-\s+/, "")) + "</li>");
+    } else {
+      if (list) { out.push("</ul>"); list = false; }
+      if (line.trim() === "") flushPara();
+      else para.push(line);
+    }
+  }
+  if (list) out.push("</ul>");
+  flushPara();
+  return out.join("") || "<p><br></p>";
+}
+function nodeToMd(n) {
+  if (n.nodeType === 3) return n.data;
+  if (n.nodeType !== 1) return "";
+  const kids = () => Array.from(n.childNodes).map(nodeToMd).join("");
+  switch (n.tagName) {
+    case "STRONG": case "B": return "**" + kids() + "**";
+    case "EM": case "I": return "*" + kids() + "*";
+    case "CODE": return "`" + kids() + "`";
+    case "BR": return "\n";
+    case "UL": case "OL":
+      return Array.from(n.children).map(li => "- " + nodeToMd(li).trim())
+        .join("\n") + "\n";
+    case "P": case "DIV": return kids() + "\n";
+    default: return kids();
+  }
+}
+const syncFromDom = () => {           // the ONLY DOM → md path
+  rawMd = nodeToMd(editor).replace(/\n{3,}/g, "\n\n").replace(/\s+$/, "");
+};
+
+/* ================= caret (single state: always on the tail) ============== */
+function setCaretAtEnd() {
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+  let n, last = null;
+  while ((n = walker.nextNode())) last = n;
+  const sel = getSelection();
+  if (last) {
+    const r = document.createRange();
+    r.setStart(last, last.data.length); r.collapse(true);
+    sel.removeAllRanges(); sel.addRange(r);
+  }
+  editor.scrollTop = editor.scrollHeight;
+}
+
+/* ================= document operations =================================== */
+function replaceDoc(md, { caretAtEnd = true } = {}) {
+  docGen++;                            // invalidate in-flight animations
+  editor.innerHTML = mdToHtml(md);
+  syncFromDom();
+  updateWords();
+  if (caretAtEnd) { editor.focus(); setCaretAtEnd(); }
+}
+function updateWords() {
+  const t = rawMd.trim();
+  wordsEl.textContent = t ? t.split(/\s+/).length + " words" : "0 words";
+  maybeGrow();
+}
+editor.addEventListener("input", () => { syncFromDom(); updateWords(); });
+
+async function waitForDoc(timeoutMs = 4000) {    // contract §3 helper
+  const t0 = Date.now();
+  while ((resultQueue.length || animating > 0) && Date.now() - t0 < timeoutMs)
+    await new Promise(r => setTimeout(r, 80));
+}
+/* ================= vocabulary (client-side, Hex skips it) ================ */
+let vocabRules = [];
+function buildVocabRules(entries) {
+  const rules = [];
+  for (const e of entries) {
+    for (const form of [e.term, ...(e.sounds_like || [])]) {
+      const pat = form.trim().split(/\s+/).map(w =>
+        w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+      rules.push({ re: new RegExp("\\b" + pat + "\\b", "gi"), term: e.term });
+    }
+  }
+  rules.sort((a, b) => b.re.source.length - a.re.source.length);
+  return rules;
+}
+function applyVocab(text) {
+  for (const r of vocabRules) text = text.replace(r.re, r.term);
+  return lightFormat(text);
+}
+/* light formatting applied to every chunk — no Polish button needed */
+function lightFormat(text) {
+  return text
+    .replace(/\bi\b/g, "I")
+    .replace(/\bi'(m|ve|ll|d)\b/g, (m, s) => "I'" + s)
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.!?;:])/g, "$1")
+    .replace(/([!?,;:])(?=[A-Za-z])/g, "$1 "); // period skipped: saves 3.5, 1,000
+}
+fetch("/api/vocab").then(r => r.json())
+  .then(d => { vocabRules = buildVocabRules(d.entries || []); })
+  .catch(() => {});
+
+/* ================= audio capture ========================================= */
+const WORKLET_SRC = `
+class ChunkProcessor extends AudioWorkletProcessor {
+  constructor() { super(); this.pcm = []; this.frames = 0; this.tick = 0; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (!ch) return true;
+    let sum = 0;
+    for (let i = 0; i < ch.length; i++) sum += ch[i] * ch[i];
+    const rms = Math.sqrt(sum / ch.length);
+    if ((this.tick++ & 31) === 0) this.port.postMessage({ rms });
+    this.pcm.push(new Float32Array(ch));
+    this.frames += ch.length;
+    if ((this.tick & 7) === 0 && this.frames > 0) {
+      this.port.postMessage({ push: { pcm: this.pcm, frames: this.frames, rms } });
+      this.pcm = []; this.frames = 0;
+    }
+    return true;
+  }
+}
+registerProcessor("chunk-processor", ChunkProcessor);
+`;
+
+const SILENCE_RMS = 0.012;   // below this counts as quiet
+const SILENCE_MS = 350;      // trailing quiet → cut
+const MIN_CHUNK_MS = 700;
+const MAX_CHUNK_MS = 4000;
+const OVERLAP_MS = 300;
+const PARAGRAPH_GAP_MS = 1500;
+
+let recording = false, audioCtx = null, stream = null, node = null;
+let sampleRate = 48000;
+let pending = { pcm: [], frames: 0 };
+let quietMs = 0, chunkHadSpeech = false, lastCutWasPause = false;
+let lastSpeechAt = 0, overlapFrames = [];
+const resultQueue = [];      // order slots: undefined=in-flight, false=failed
+let chunkCount = 0, lastLatency = 0;
+let lastRaw = null;          // pre-AI-pass snapshot for Revert
+let clearArmed = 0;
+let pendingBreak = false;       // "new line" said → next chunk starts fresh
+
+async function startRecording() {
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true },
+  });
+  audioCtx = new AudioContext();
+  sampleRate = audioCtx.sampleRate;
+  const url = URL.createObjectURL(
+    new Blob([WORKLET_SRC], { type: "application/javascript" }));
+  await audioCtx.audioWorklet.addModule(url);
+  URL.revokeObjectURL(url);
+  node = new AudioWorkletNode(audioCtx, "chunk-processor");
+  node.port.onmessage = ev => {
+    if (ev.data.rms !== undefined) onLevel(ev.data.rms);
+    else if (ev.data.push) onPush(ev.data.push);
+  };
+  audioCtx.createMediaStreamSource(stream).connect(node);
+  pending = { pcm: [], frames: 0 };
+  quietMs = 0; chunkHadSpeech = false; overlapFrames = [];
+  recording = true;
+  recBtn.classList.add("recording");
+  setStatus("recording…");
+}
+function stopRecording(flush = true) {
+  recording = false;
+  if (flush && pending.frames > 0) emitChunk("max");
+  if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; node = null; }
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  recBtn.classList.remove("recording");
+  levelHistory.fill(0);
+  if (!resultQueue.length) setStatus("paused");
+}
+function onPush(push) {
+  if (!recording) return;
+  pending.pcm.push(...push.pcm);
+  pending.frames += push.frames;
+  const ms = (pending.frames / sampleRate) * 1000;
+  const loud = push.rms >= SILENCE_RMS;
+  if (loud) chunkHadSpeech = true;
+  else quietMs += (push.frames / sampleRate) * 1000;
+  if (loud) quietMs = 0;
+  if (ms >= MAX_CHUNK_MS || (ms >= MIN_CHUNK_MS && quietMs >= SILENCE_MS))
+    emitChunk(quietMs >= SILENCE_MS ? "pause" : "max");
+}
+
+function toWav(blocks, rate) {
+  let total = 0;
+  for (const a of blocks) total += a.length;
+  const buf = new ArrayBuffer(44 + total * 2);
+  const v = new DataView(buf);
+  const wstr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  wstr(0, "RIFF"); v.setUint32(4, 36 + total * 2, true); wstr(8, "WAVE");
+  wstr(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  wstr(36, "data"); v.setUint32(40, total * 2, true);
+  let o = 44;
+  for (const a of blocks)
+    for (let i = 0; i < a.length; i++, o += 2)
+      v.setInt16(o, Math.max(-1, Math.min(1, a[i])) * 32767, true);
+  return buf;
+}
+
+function emitChunk(reason = "pause") {
+  if (pending.frames === 0) return;
+  const hadSpeech = chunkHadSpeech;      // never send all-silence audio
+  const wasPause = reason === "pause";
+  const wav = hadSpeech
+    ? toWav(overlapFrames.concat(pending.pcm), sampleRate) : null;
+  const want = sampleRate * OVERLAP_MS / 1000;
+  const keep = [];
+  let n = 0;
+  for (let i = pending.pcm.length - 1; i >= 0 && n < want; i--) {
+    keep.unshift(pending.pcm[i]); n += pending.pcm[i].length;
+  }
+  overlapFrames = keep;
+  pending = { pcm: [], frames: 0 };
+  quietMs = 0; chunkHadSpeech = false;
+  lastCutWasPause = wasPause;
+  if (wav) sendChunk(wav);
+}
+
+async function sendChunk(wav) {
+  chunkCount++;
+  const sentenceEnd = lastCutWasPause;       // captured at cut time
+  const t0 = performance.now();
+  const paragraph = lastSpeechAt > 0 && (t0 - lastSpeechAt) > PARAGRAPH_GAP_MS;
+  lastSpeechAt = t0;
+  resultQueue.push(undefined);               // reserve my order slot
+  const slot = resultQueue.length - 1;
+  try {
+    const r = await fetch("/api/transcribe", { method: "POST", body: wav });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ("http " + r.status));
+    resultQueue[slot] = {
+      text: applyVocab((d.text || "").trim()), sentenceEnd, paragraph,
+    };
+  } catch (e) {
+    resultQueue[slot] = false;               // failed: skip, keep order
+    setStatus("transcription failed: " + e.message, true);
+  }
+  lastLatency = Math.round(performance.now() - t0);
+  drainQueue();
+}
+
+function drainQueue() {
+  while (resultQueue.length && resultQueue[0] !== undefined) {
+    const res = resultQueue.shift();
+    if (res) insertChunk(res);
+  }
+  if (!resultQueue.length && recording)
+    setStatus(`recording · chunk ${chunkCount} · last ${lastLatency} ms`);
+}
+
+/* ================= typewriter (generation-safe) ========================== */
+function typewriter(el, text, gen, done) {
+  animating++;
+  let i = 0;
+  const step = Math.max(2, Math.round(text.length / 40));  // ≤ ~40 ticks
+  const iv = setInterval(() => {
+    if (gen !== docGen) {                   // document was replaced → abort
+      clearInterval(iv); animating--; return;
+    }
+    i += step;
+    el.textContent = text.slice(0, i);
+    setCaretAtEnd();                        // caret ALWAYS rides the tail
+    if (i >= text.length) {
+      clearInterval(iv);
+      el.textContent = text;
+      setCaretAtEnd();
+      animating--;
+      done();
+    }
+  }, 18);
+}
+
+/* ================= chunk insertion (the single writer) =================== */
+const FILLERS = new Set(["um","uh","umm","uhh","er","ah","hmm","erm"]);
+const ENUM_RE = new RegExp(
+  "^(first|second|third|fourth|fifth|sixth|seventh|next|another|last|lastly"
+  + "|finally|number\\s+(?:one|two|three|four|five|six|seven|eight|nine|ten"
+  + "|\\d+))\\b[,\\s]*", "i");
+
+function insertChunk({ text, sentenceEnd, paragraph }) {
+  if (!text) return;
+  // "new line" said earlier → this chunk starts a fresh paragraph
+  paragraph = paragraph || pendingBreak;
+  pendingBreak = false;
+  // fillers-only chunks are dropped entirely
+  const words = text.split(/\s+/);
+  const meaningful = words
+    .filter(w => !FILLERS.has(w.toLowerCase().replace(/[.,!?;:]+$/, "")));
+  if (!meaningful.length) return;
+  if (meaningful.length !== words.length) text = meaningful.join(" ");
+  // tiny fragments ("U" split off "UFO" by a fast cut) merge into next chunk
+  if (text.replace(/[^A-Za-z0-9]/g, "").length <= 2) {
+    shortStash = shortStash ? shortStash + " " + text : text;
+    setTimeout(flushStashToDoc, 2500);       // don't hold it forever
+    return;
+  }
+  if (shortStash) { text = shortStash + " " + text; shortStash = ""; }
+  // voice command: "new line" / "new paragraph" → break before next chunk
+  if (/^(new|next)[\s-]*(line|paragraph)\b[.!]?$/i.test(text)) {
+    pendingBreak = true;
+    setCaretAtEnd();
+    return;
+  }
+  // chunk cut at a speech pause → close the sentence unless ASR already did
+  if (sentenceEnd && !/[.!?]["')\]]?$/.test(text))
+    text = text.replace(/[,;:\s]+$/, "") + ".";
+  const isEnum = ENUM_RE.test(text);
+  if (isEnum) text = text.replace(ENUM_RE, "");
+  text = text.charAt(0).toUpperCase() + text.slice(1);
+
+  // Insert as DOM nodes and put the caret on the tail — no exceptions.
+  const gen = docGen;
+
+  if (isEnum) {
+    let ul = editor.lastElementChild;
+    if (!ul || ul.tagName !== "UL") {
+      ul = document.createElement("ul"); editor.appendChild(ul);
+    }
+    const li = document.createElement("li");
+    ul.appendChild(li);
+    typewriter(li, text, gen, finish);
+  } else {
+    const last = editor.lastElementChild;
+    const canJoin = !paragraph && last && last.tagName === "P";
+    if (canJoin) {
+      const joinSpace = !/\s$/.test(last.textContent) ? " " : "";
+      const span = document.createElement("span");
+      last.appendChild(document.createTextNode(joinSpace));
+      last.appendChild(span);
+      typewriter(span, text, gen,
+        () => { span.replaceWith(span.textContent); finish(); });
+    } else {
+      const p = document.createElement("p");
+      editor.appendChild(p);
+      typewriter(p, text, gen, finish);
+    }
+  }
+  setCaretAtEnd();
+
+  function finish() {
+    syncFromDom();
+    updateWords();
+    setCaretAtEnd();
+  }
+}
+
+/* instant (unanimated) stash flush — keeps DOM and rawMd consistent */
+function flushStashInstant() {
+  if (!shortStash) return;
+  const text = shortStash.charAt(0).toUpperCase() + shortStash.slice(1);
+  shortStash = "";
+  const last = editor.lastElementChild;
+  if (last && last.tagName === "P") {
+    last.appendChild(document.createTextNode(
+      (/\s$/.test(last.textContent) ? "" : " ") + text));
+  } else {
+    const p = document.createElement("p");
+    p.textContent = text;
+    editor.appendChild(p);
+  }
+  syncFromDom();
+  updateWords();
+}
+
+/* a stashed fragment with no successor lands on its own after 2.5s */
+function flushStashToDoc() {
+  if (!shortStash) return;
+  const text = shortStash.charAt(0).toUpperCase() + shortStash.slice(1);
+  shortStash = "";
+  const gen = docGen;
+  const last = editor.lastElementChild;
+  if (last && last.tagName === "P") {
+    const span = document.createElement("span");
+    last.appendChild(document.createTextNode(" "));
+    last.appendChild(span);
+    typewriter(span, text, true, gen, () => {
+      span.replaceWith(span.textContent); syncFromDom(); updateWords();
+    });
+  } else {
+    const p = document.createElement("p");
+    p.textContent = text;
+    editor.appendChild(p);
+    syncFromDom(); updateWords();
+  }
+}
+
+/* ================= record button / keys ================================== */
+recBtn.onclick = () => {
+  if (recording) stopRecording();
+  else startRecording().catch(e => setStatus("mic error: " + e.message, true));
+};
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && recording) { e.preventDefault(); stopRecording(); }
+  if (e.ctrlKey && e.key === "Enter") { e.preventDefault(); copyBtn.click(); }
+  if (!e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "p") { e.preventDefault(); polishBtn.click(); }   // Alt+P polish
+  if (k === "x") { e.preventDefault(); clearBtn.click(); }    // Alt+X clear
+});
+
+/* ================= polish / list / revert ================================ */
+async function aiPass(btn, endpoint, label) {
+  const wasRecording = recording;
+  if (recording) stopRecording();
+  await waitForDoc();                        // queue + animations settled
+  flushStashInstant();                       // DOM-consistent stash flush
+  const scan = $("scan");
+  scan.hidden = false;
+  try {
+    const text = rawMd.trim();
+    if (!text) throw new Error("nothing to " + label.toLowerCase());
+    btn.disabled = true;
+    btn.textContent = label + "ing…";
+    setStatus(`${label.toLowerCase()}ing…`);
+    const r = await fetch(endpoint, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ("http " + r.status));
+    const out = (d.text || "").trim();
+    if (!out) throw new Error("empty response — original kept");
+    lastRaw = { value: rawMd };
+    replaceDoc(out + "\n");                  // caret to end, gen bumped
+    revertBtn.hidden = false;
+    setStatus(label.toLowerCase() + " done");
+  } catch (err) {
+    setStatus(`${label.toLowerCase()} failed: ` + err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+    scan.hidden = true;
+    if (wasRecording) startRecording().catch(() => setStatus("press ● to resume"));
+  }
+}
+polishBtn.onclick = () => aiPass(polishBtn, "/api/polish", "Polish");
+revertBtn.onclick = () => {
+  if (!lastRaw) return;
+  replaceDoc(lastRaw.value);
+  lastRaw = null; revertBtn.hidden = true;
+  setStatus("reverted");
+};
+
+/* ================= clear / copy ========================================== */
+clearBtn.onclick = () => {
+  if (!rawMd) return;
+  if (Date.now() - clearArmed > 2000) {          // two-step confirm
+    clearArmed = Date.now();
+    clearBtn.textContent = "Sure?";
+    setTimeout(() => (clearBtn.textContent = "Clear"), 2000);
+    return;
+  }
+  shortStash = "";
+  replaceDoc("", { caretAtEnd: false });
+  editor.focus(); setCaretAtEnd();
+  lastRaw = null; revertBtn.hidden = true;
+  clearBtn.textContent = "Clear";
+};
+
+copyBtn.onclick = async () => {
+  report("copy clicked");
+  if (recording) { try { stopRecording(); } catch (e) { report("stop err " + e); } }
+  await waitForDoc(1500);                        // animations settle first
+  flushStashInstant();                           // consistent with DOM
+  const full = rawMd.trim();                     // read AFTER settling
+  if (!full) return setStatus("nothing to copy", true);
+  copyBtn.disabled = true;
+  copyBtn.textContent = "Done…";
+  setStatus("copying to clipboard…");
+  try {
+    const r = await fetch("/api/copy", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: full }),
+    });
+    report("copy fetch done " + r.status);
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ("http " + r.status));
+    copyBtn.textContent = "Done ✓";
+    setStatus(d.verified
+      ? `copied ${full.split(/\s+/).length} words — verified on clipboard`
+      : "copy sent but clipboard mismatch — check manually", !d.verified);
+    fetch("/api/close?paste=1", { method: "POST" }).catch(() => {});
+    setTimeout(() => window.close(), 900);       // may be blocked
+  } catch (e) {
+    report("copy failed " + e);
+    setStatus("copy failed: " + e.message, true);
+    copyBtn.disabled = false;
+    copyBtn.textContent = "Done";
+  }
+};
+
+/* ================= window growth ========================================= */
+let grownTo = 0, lastGrowAt = 0;
+function maybeGrow() {
+  const need = editor.scrollHeight - editor.clientHeight;
+  const STEP = 140;                          // grow in calm, visible chunks
+  if (need < STEP - 40) return;              // wait until a step's worth hides
+  const maxH = Math.round(window.screen.height * 0.5);
+  const wanted = window.innerHeight + need + 20;
+  const target = Math.min(Math.ceil(wanted / STEP) * STEP, maxH);
+  if (target <= grownTo || target <= window.innerHeight) return;
+  const now = Date.now();
+  if (now - lastGrowAt < 800) return;
+  grownTo = target;
+  lastGrowAt = now;
+  fetch("/api/resize", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ height: target }),
+  }).catch(() => {});
+}
+
+/* ================= waveform ============================================== */
+let levelHistory = new Array(100).fill(0);
+let phase = 0;
+function drawWave() {
+  const W = waveCv.width, H = waveCv.height, mid = H / 2;
+  waveCtx.clearRect(0, 0, W, H);
+  phase += recording ? 0.35 : 0.06;
+  for (let i = 0; i < levelHistory.length; i++) {
+    const v = levelHistory[i];
+    const x = (i / levelHistory.length) * W;
+    // recording: pure mic level (silence = visual silence);
+    // idle: tiny ambient ripple so the page feels alive
+    const idle = !recording ? (Math.sin(phase + i * 0.2) * 0.5 + 0.5) * 0.04 : 0;
+    const h = Math.max(2, Math.min(H - 4, (v * 2.4 + idle) * H));
+    const hue = 190 + Math.min(120, v * 900);
+    waveCtx.fillStyle = `hsla(${hue}, 85%, 65%, ${0.3 + Math.min(0.6, v * 3)})`;
+    waveCtx.fillRect(x, mid - h / 2, 2.2, h);
+  }
+  requestAnimationFrame(drawWave);
+}
+requestAnimationFrame(drawWave);
+function onLevel(rms) {
+  levelHistory.push(Math.min(1, rms * 8));
+  levelHistory.shift();
+}
+function setStatus(msg, err = false) {
+  statusEl.textContent = msg;
+  statusEl.classList.toggle("err", err);
+}
+
+/* when the compositor resizes the window, keep the tail in view */
+window.addEventListener("resize", () => setCaretAtEnd());
+
+/* ================= boot =================================================== */
+editor.focus();
+fetch("/api/status").then(r => r.json()).then(s => {
+  const bad = [];
+  if (s.hex !== "ok") bad.push("Hex down");
+  if (s.opencode !== "ok") { bad.push("OpenCode down (polish disabled)");
+    polishBtn.disabled = true; }
+  if (bad.length) setStatus(bad.join(" · "), true);
+  if (s.hex === "ok")
+    startRecording().catch(() => setStatus("press Rec to allow the mic"));
+}).catch(() => setStatus("server error", true));
+
+report("page loaded");
+</script>
+</body>
+</html>

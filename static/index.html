@@ -100,7 +100,7 @@
     <button id="recBtn" title="Record / pause (also Esc)"></button>
     <div class="spacer"></div>
     <button id="clearBtn" title="Erase everything (Alt+X)">Clear</button>
-    <button id="copyBtn" title="Copy to clipboard, paste into your last app, and close (Ctrl+Enter)">Done</button>
+    <button id="copyBtn" title="Copy to clipboard, paste into your last app, and close (Ctrl+Enter) · Ctrl+Shift+Enter = copy &amp; stay">Done</button>
   </div>
 
 <script>
@@ -645,7 +645,11 @@ recBtn.onclick = () => {
 };
 document.addEventListener("keydown", e => {
   if (e.key === "Escape" && recording) { e.preventDefault(); stopRecording(); }
-  if (e.ctrlKey && e.key === "Enter") { e.preventDefault(); copyBtn.click(); }
+  if (e.ctrlKey && e.key === "Enter") {
+    e.preventDefault();
+    if (e.shiftKey) deliver({ close: false }); else deliver({ close: true });
+    return;
+  }
   if (!e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === "p") { e.preventDefault(); polishBtn.click(); }   // Alt+P polish
@@ -732,7 +736,9 @@ clearBtn.onclick = () => {
   clearBtn.textContent = "Clear";
 };
 
-copyBtn.onclick = async () => {
+copyBtn.onclick = () => deliver({ close: true });
+async function deliver({ close }) {
+  if (copyBtn.disabled) return;
   report("copy clicked");
   if (recording) { try { stopRecording(); } catch (e) { report("stop err " + e); } }
   await waitForDoc(1500);                        // animations settle first
@@ -755,8 +761,12 @@ copyBtn.onclick = async () => {
     setStatus(d.verified
       ? `copied ${full.split(/\s+/).length} words — verified on clipboard`
       : "copy sent but clipboard mismatch — check manually", !d.verified);
-    fetch("/api/close?paste=1", { method: "POST" }).catch(() => {});
-    setTimeout(() => window.close(), 900);       // may be blocked
+    if (close) {
+      fetch("/api/close?paste=1", { method: "POST" }).catch(() => {});
+      setTimeout(() => window.close(), 900);     // may be blocked
+    } else {                                     // copy & stay: keep draft, re-arm button
+      setTimeout(() => { copyBtn.disabled = false; copyBtn.textContent = "Done"; }, 1200);
+    }
   } catch (e) {
     report("copy failed " + e);
     setStatus("copy failed: " + e.message, true);

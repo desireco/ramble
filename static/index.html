@@ -315,6 +315,7 @@ let sampleRate = 48000;
 let pending = { pcm: [], frames: 0 };
 let quietMs = 0, chunkHadSpeech = false, lastCutWasPause = false;
 let lastSpeechAt = 0, overlapFrames = [];
+let gapBeforeNextChunk = false;  // long silence preceded the pending speech → paragraph
 const resultQueue = [];      // order slots: undefined=in-flight, false=failed
 let chunkCount = 0, lastLatency = 0;
 let lastRaw = null;          // pre-AI-pass snapshot for Revert
@@ -359,7 +360,12 @@ function onPush(push) {
   pending.frames += push.frames;
   const ms = (pending.frames / sampleRate) * 1000;
   const loud = push.rms >= SILENCE_RMS;
-  if (loud) chunkHadSpeech = true;
+  if (loud) {
+    chunkHadSpeech = true;
+    const now = performance.now();            // silence gap preceding this speech
+    if (lastSpeechAt > 0 && now - lastSpeechAt > PARAGRAPH_GAP_MS) gapBeforeNextChunk = true;
+    lastSpeechAt = now;
+  }
   else quietMs += (push.frames / sampleRate) * 1000;
   if (loud) quietMs = 0;
   if (ms >= MAX_CHUNK_MS || (ms >= MIN_CHUNK_MS && quietMs >= SILENCE_MS))
@@ -407,8 +413,8 @@ async function sendChunk(wav) {
   chunkCount++;
   const sentenceEnd = lastCutWasPause;       // captured at cut time
   const t0 = performance.now();
-  const paragraph = lastSpeechAt > 0 && (t0 - lastSpeechAt) > PARAGRAPH_GAP_MS;
-  lastSpeechAt = t0;
+  const paragraph = gapBeforeNextChunk;      // gap measured in onPush
+  gapBeforeNextChunk = false;
   resultQueue.push(undefined);               // reserve my order slot
   const slot = resultQueue.length - 1;
   try {

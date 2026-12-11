@@ -63,6 +63,14 @@
   button:disabled { opacity: .45; cursor: default; }
   .spacer { flex: 1; }
   #revertBtn { padding: 7px 10px; font-size: 15px; }
+  #discardBtn { padding: 7px 10px; font-size: 15px; color: var(--dim); }
+  #discardBtn:hover { color: var(--rec); border-color: var(--rec); }
+  #restore { display: flex; align-items: center; gap: 8px; font-size: 12px;
+    color: var(--dim); background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 4px 8px; }
+  #restore[hidden] { display: none; }
+  #restore span { flex: 1; }
+  #restore button { padding: 2px 10px; font-size: 12px; border-radius: 6px; }
 
   /* rec: quiet dot button — red dot when armed, pulsing when live */
   #recBtn { width: 34px; height: 34px; border-radius: 50%; padding: 0;
@@ -87,12 +95,15 @@
     <canvas id="wave" width="260" height="60"></canvas>
     <div id="status">status check…</div>
   </div>
+  <div id="restore" hidden><span id="restoreMsg"></span>
+    <button id="restoreBtn">Restore</button><button id="restoreX" title="Dismiss">×</button></div>
   <div id="editWrap">
     <div id="editor" contenteditable="true" spellcheck="false"
       data-ph='Talk — text appears here · say "new line" for a break'></div>
     <div id="scan" hidden></div>
   </div>
   <div id="bottom">
+    <button id="discardBtn" title="Discard and close (Ctrl+W) — restorable next time">✕</button>
     <button id="polishBtn" title="AI cleans up the text — same words, clearer; selected text only if any (Alt+P)">Polish</button>
     <button id="listBtn" title="Turn enumerations into bullet lists (Alt+L)">List</button>
     <button id="revertBtn" hidden title="Undo the last Polish">↺</button>
@@ -133,7 +144,7 @@ const $ = id => document.getElementById(id);
 const editor = $("editor"), statusEl = $("status"), wordsEl = $("words");
 const recBtn = $("recBtn"), polishBtn = $("polishBtn"), revertBtn = $("revertBtn");
 const clearBtn = $("clearBtn"), copyBtn = $("copyBtn");
-const listBtn = $("listBtn");
+const discardBtn = $("discardBtn"), listBtn = $("listBtn");
 const waveCv = $("wave"), waveCtx = waveCv.getContext("2d");
 
 /* ================= audible feedback (server-side paplay) ================= */
@@ -160,6 +171,18 @@ let shortStash = "";                  // tiny fragment awaiting the next chunk
 let stashTimer = 0;                   // the one pending stash-flush timer
 let queueEpoch = 0;                   // bumped by Clear/Discard/Restore: stale results are dropped
 let lastChunkText = "";               // previous inserted chunk (overlap dedupe)
+
+/* ================= draft autosave (localStorage, all guarded) ============ */
+const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const lsDel = k => { try { localStorage.removeItem(k); } catch {} };
+let draftTimer = 0;
+function saveDraftSoon() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    if (rawMd.trim()) lsSet("ramble.draft", rawMd); else lsDel("ramble.draft");
+  }, 500);
+}
 
 const escHtml = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;")
                       .replace(/>/g, "&gt;");
@@ -208,6 +231,7 @@ function nodeToMd(n) {
 }
 const syncFromDom = () => {           // the ONLY DOM → md path
   rawMd = nodeToMd(editor).replace(/\n{3,}/g, "\n\n").replace(/\s+$/, "");
+  saveDraftSoon();
 };
 
 /* ================= caret (single state: always on the tail) ============== */
@@ -639,12 +663,22 @@ function flushStashToDoc() {
 }
 
 /* ================= record button / keys ================================== */
+let escArmed = 0;
 recBtn.onclick = () => {
   if (recording) stopRecording();
   else startRecording().catch(e => setStatus("mic error: " + e.message, true));
 };
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape" && recording) { e.preventDefault(); stopRecording(); }
+  if (e.key === "Escape") {
+    e.preventDefault();
+    if (recording) return stopRecording();
+    if (!(editor.innerText || "").trim()) return discard();
+    if (Date.now() - escArmed < 2000) return discard();
+    escArmed = Date.now();
+    setStatus("Esc again to discard (restorable)");
+    return;
+  }
+  if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "w") { e.preventDefault(); discard(); return; }
   if (e.ctrlKey && e.key === "Enter") {
     e.preventDefault();
     if (e.shiftKey) deliver({ close: false }); else deliver({ close: true });
@@ -758,6 +792,9 @@ async function deliver({ close }) {
     if (!r.ok) throw new Error(d.error || ("http " + r.status));
     copyBtn.textContent = "Done ✓";
     sndDone();
+    if (close) {                                 // delivered: nothing to restore
+      clearTimeout(draftTimer); lsDel("ramble.draft"); lsDel("ramble.discarded");
+    }
     setStatus(d.verified
       ? `copied ${full.split(/\s+/).length} words — verified on clipboard`
       : "copy sent but clipboard mismatch — check manually", !d.verified);
@@ -773,7 +810,61 @@ async function deliver({ close }) {
     copyBtn.disabled = false;
     copyBtn.textContent = "Done";
   }
+}
+
+/* ================= discard + restore ===================================== */
+function discard() {
+  if (recording) stopRecording(false);           // no flush
+  flushStashInstant();                           // keep a stashed fragment in the saved draft
+  const md = rawMd;
+  resetQueue();
+  clearTimeout(draftTimer);
+  if (md.trim()) lsSet("ramble.discarded", JSON.stringify({ md, ts: Date.now() }));
+  lsDel("ramble.draft");
+  replaceDoc("", { caretAtEnd: false });
+  clearTimeout(draftTimer); lsDel("ramble.draft");
+  lastRaw = null; revertBtn.hidden = true;
+  fetch("/api/close", { method: "POST" }).catch(() => {});
+  setTimeout(() => window.close(), 300);
+}
+discardBtn.onclick = discard;
+
+let restoreKey = null, restoreMd = "", restoreTimer = 0;
+function hideRestore() { $("restore").hidden = true; clearTimeout(restoreTimer); }
+function offerRestore() {
+  let md = "";
+  const d = lsGet("ramble.draft");
+  if (d && d.trim()) {                 // window died without Done/Discard
+    md = d; restoreKey = "ramble.draft";
+  } else {
+    try {
+      const o = JSON.parse(lsGet("ramble.discarded") || "null");
+      if (o && o.md && o.md.trim() && Date.now() - o.ts < 24 * 3600 * 1000) {
+        md = o.md; restoreKey = "ramble.discarded";
+      }
+    } catch {}
+  }
+  if (!md) return;
+  restoreMd = md;
+  // park a live-draft candidate so this session's autosave can't overwrite it
+  if (restoreKey === "ramble.draft") {
+    lsSet("ramble.discarded", JSON.stringify({ md, ts: Date.now() }));
+    lsDel("ramble.draft"); restoreKey = "ramble.discarded";
+  }
+  const n = md.trim().split(/\s+/).length;
+  $("restoreMsg").textContent = `Restore last draft (${n} words)?`;
+  $("restore").hidden = false;
+  restoreTimer = setTimeout(hideRestore, 8000);
+}
+$("restoreBtn").onclick = async () => {
+  // keep anything dictated since boot: old draft first, new text after it
+  await waitForDoc(1500);
+  flushStashInstant();
+  replaceDoc(restoreMd + (rawMd.trim() ? "\n\n" + rawMd : ""));
+  lsDel(restoreKey); hideRestore();
+  setStatus("draft restored");
 };
+$("restoreX").onclick = () => { lsDel(restoreKey); hideRestore(); };
 
 /* ================= window growth ========================================= */
 let grownTo = 0, lastGrowAt = 0;
@@ -830,6 +921,7 @@ window.addEventListener("resize", () => setCaretAtEnd());
 
 /* ================= boot =================================================== */
 editor.focus();
+offerRestore();
 fetch("/api/status").then(r => r.json()).then(s => {
   const bad = [];
   if (s.hex !== "ok") bad.push("Hex isn't running — open Hex, Ramble reconnects on its own");

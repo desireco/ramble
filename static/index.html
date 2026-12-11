@@ -82,6 +82,9 @@
   #recBtn:active { transform: scale(0.92); }
   #recBtn.recording { border-color: var(--rec); }
   #recBtn.recording::after { animation: dotpulse 1.4s ease-out infinite; }
+  #live { color: var(--dim); font-size: 12px; font-style: italic; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; padding: 0 4px; }
+  #live[hidden] { display: none; }
   @keyframes dotpulse {
     0%   { box-shadow: 0 0 0 0 rgba(243,139,168,.55); }
     70%  { box-shadow: 0 0 0 10px rgba(243,139,168,0); }
@@ -102,6 +105,7 @@
       data-ph='Talk — text appears here · say "new line" for a break'></div>
     <div id="scan" hidden></div>
   </div>
+  <div id="live" hidden></div>
   <div id="bottom">
     <button id="polishBtn" title="AI cleans up the text — same words, clearer; selected text only if any (Alt+P)">Polish</button>
     <button id="listBtn" title="Turn enumerations into bullet lists (Alt+L)">List</button>
@@ -139,12 +143,19 @@
 
    4. THE QUEUE. Transcription results carry a reserved slot in `resultQueue`
       and are applied strictly in order. One writer (insertChunk) at a time.
+
+   5. TWO MODES. "stream" (primary): 16 kHz s16le audio is POSTed in ~250 ms
+      sequential uploads to Hex's live API; SSE `segment` events (one per
+      pause) become resolved queue items; `partial`s only feed a dim preview
+      line OUTSIDE the editor. "chunks" (fallback): the VAD cutter sends WAV
+      chunks. Any stream failure flips to chunks mid-recording; never blocks.
    ==========================================================================*/
 const $ = id => document.getElementById(id);
 const editor = $("editor"), statusEl = $("status"), wordsEl = $("words");
 const recBtn = $("recBtn"), polishBtn = $("polishBtn"), revertBtn = $("revertBtn");
 const clearBtn = $("clearBtn"), copyBtn = $("copyBtn");
 const discardBtn = $("discardBtn"), listBtn = $("listBtn");
+const liveEl = $("live");
 const waveCv = $("wave"), waveCtx = waveCv.getContext("2d");
 
 /* ================= audible feedback (server-side paplay) ================= */
@@ -266,7 +277,7 @@ function updateWords() {
     tipShown = true;
     setStatus("tip: Alt+P polishes · Ctrl+Enter delivers");
     setTimeout(() => {
-      if (recording) setStatus(`recording · chunk ${chunkCount} · last ${lastLatency} ms`);
+      if (recording) setStatus(recStatus());
     }, 6000);
   }
 }
@@ -290,6 +301,8 @@ editor.addEventListener("input", e => {
 });
 
 async function waitForDoc(timeoutMs = 4000) {    // contract §3 helper
+  if (streamFinishP)                               // in-flight stream finish: up to ~5 s
+    await Promise.race([streamFinishP, new Promise(r => setTimeout(r, 5000))]);
   const t0 = Date.now();
   while ((resultQueue.length || animating > 0) && Date.now() - t0 < timeoutMs)
     await new Promise(r => setTimeout(r, 80));
@@ -356,7 +369,7 @@ const OVERLAP_MS = 300;
 const PARAGRAPH_GAP_MS = 1500;
 
 let recording = false, audioCtx = null, stream = null, node = null;
-let sampleRate = 48000;
+let sampleRate = 16000;
 let pending = { pcm: [], frames: 0 };
 let quietMs = 0, chunkHadSpeech = false, lastCutWasPause = false;
 let lastSpeechAt = 0, overlapFrames = [];
@@ -367,6 +380,27 @@ let chunkCount = 0, lastLatency = 0;
 let lastRaw = null;          // pre-AI-pass snapshot for Revert
 let clearArmed = 0;
 let pendingBreak = false;       // "new line" said → next chunk starts fresh
+
+/* ----- stream mode state ----- */
+let mode = "chunks";                 // "stream" | "chunks" (per recording)
+let streamsOK = false;               // /api/status said streams:true (cached at boot)
+let streamWhy = "";                  // why we're in chunks mode (status line)
+let streamPartials = false;          // start said partials:true
+let sess = 0;                        // recording session id (stale-callback guard)
+let es = null;                       // EventSource
+let outBuf = [], outBytes = 0, lastFlushAt = 0;
+let sendChain = Promise.resolve();   // strictly sequential uploads
+let queuedSamples = 0;               // samples handed to the uploader this session
+let streamCutMs = 0;                 // audio before a Clear: segments ending ≤ this are dropped
+let seenSeg = new Set(), lastSegEnd = 0, segCount = 0;
+let streamFinishP = null;            // in-flight finish (waitForDoc waits on it)
+const queuedMs = () => (queuedSamples / 16000) * 1000;
+const jpost = (url, body) => fetch(url, { method: "POST", body });
+function recStatus() {
+  if (mode === "stream") return "recording · live" + (segCount ? ` · ${segCount} segments` : "");
+  return "recording · chunks" + (chunkCount ? ` · chunk ${chunkCount} · last ${lastLatency} ms` : "")
+    + (streamWhy ? ` · (${streamWhy})` : "");
+}
 
 async function startRecording() {
   stream = await navigator.mediaDevices.getUserMedia({
@@ -384,41 +418,195 @@ async function startRecording() {
     if (ev.data.rms !== undefined) onLevel(ev.data.rms);
     else if (ev.data.push) onPush(ev.data.push);
   };
+  await beginSession();               // mode selection happens before audio flows
   audioCtx.createMediaStreamSource(stream).connect(node);
+}
+/* everything after the mic: mode selection, state reset, UI (testable alone) */
+async function beginSession() {
+  if (streamFinishP)                  // previous finish must release the stream slot
+    await Promise.race([streamFinishP, new Promise(r => setTimeout(r, 5000))]);
+  const my = ++sess;
   pending = { pcm: [], frames: 0 };
   quietMs = 0; chunkHadSpeech = false; overlapFrames = [];
   lastCutReason = "pause";            // fresh capture: no audio overlap to dedupe
+  outBuf = []; outBytes = 0; lastFlushAt = performance.now();
+  sendChain = Promise.resolve(); queuedSamples = 0; streamCutMs = 0;
+  seenSeg = new Set(); lastSegEnd = 0; segCount = 0;
+  mode = "chunks"; streamWhy = "";
+  if (streamsOK && sampleRate !== 16000) streamWhy = "mic not 16 kHz";
+  else if (streamsOK) {
+    try {
+      const r = await jpost("/api/stream/start");
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || ("http " + r.status));
+      if (my !== sess) { jpost("/api/stream/cancel").catch(() => {}); return; }
+      mode = "stream"; streamPartials = !!d.partials;
+      openEvents(my);
+    } catch (e) { streamWhy = "live unavailable: " + e.message; }
+  } else streamWhy = "live unavailable";
   recording = true;
   recBtn.classList.add("recording");
-  setStatus("recording…");
+  setStatus(recStatus());
   sndOpen();
 }
 function stopRecording(flush = true) {
   recording = false;
-  if (flush && pending.frames > 0) emitChunk("max");
+  if (mode === "stream") {
+    if (flush) finishStream(); else cancelStream();
+  } else if (flush && pending.frames > 0) emitChunk("max");
   if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; node = null; }
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
   recBtn.classList.remove("recording");
   levelHistory.fill(0);
   if (!resultQueue.length) setStatus("paused");
 }
+
+/* ================= stream mode ============================================ */
+function closeEvents() {
+  if (es) { es.onmessage = es.onerror = null; es.close(); es = null; }
+  liveEl.hidden = true; liveEl.textContent = "";
+}
+function openEvents(my) {
+  es = new EventSource("/api/stream/events");
+  es.onmessage = ev => {
+    if (my !== sess) return;
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    onStreamEvent(m);
+  };
+  es.onerror = () => {               // EventSource retries on its own; CLOSED = give up
+    if (my === sess && es && es.readyState === 2 && mode === "stream" && recording)
+      streamFail("live connection lost");
+  };
+}
+function onStreamEvent(m) {
+  switch (m.type) {
+    case "segment": onSegment(m); break;
+    case "partial":
+      if (!streamPartials || !recording) break;
+      liveEl.textContent = ((m.stable || "") + " " + (m.tentative || "")).trim();
+      liveEl.hidden = !liveEl.textContent;
+      break;
+    case "error": case "cancelled":
+      if (mode === "stream" && recording) streamFail("live " + m.type);
+      break;
+  }
+}
+/* one Hex segment → resolved queue items (voice commands split it) */
+function onSegment(seg) {
+  if (seg.segment !== undefined) {
+    if (seenSeg.has(seg.segment)) return;
+    seenSeg.add(seg.segment);
+  }
+  liveEl.hidden = true; liveEl.textContent = "";
+  const start = seg.startMs || 0, end = seg.endMs || 0;
+  const gap = lastSegEnd > 0 && start - lastSegEnd > PARAGRAPH_GAP_MS;
+  lastSegEnd = Math.max(lastSegEnd, end);
+  if (end <= streamCutMs) return;    // spoken before Clear/Discard
+  segCount++;
+  // only a standalone command ("…thought. New line. Next…"), never prose like "a new paragraph"
+  const parts = (seg.text || "").split(
+    /(?:^|(?<=[.!?,]))\s*(?:new|next)[\s-]*(?:line|paragraph)\s*(?:[.!?,]+|$)/i);
+  parts.forEach((raw, i) => {
+    const text = applyVocab(raw.trim());
+    if (text)
+      resultQueue.push({ text, sentenceEnd: true, paragraph: i > 0 || gap, prevCut: "pause" });
+    // trailing/lone command: let insertChunk's own voice-command path arm the break
+    if (!text && i > 0 && i === parts.length - 1)
+      resultQueue.push({ text: "new line", sentenceEnd: true, paragraph: false, prevCut: "pause" });
+  });
+  drainQueue();
+}
+function streamFail(why) {           // → chunks, seamlessly; audio already sent stays sent
+  if (mode !== "stream") return;
+  mode = "chunks"; streamWhy = why;
+  jpost("/api/stream/cancel").catch(() => {});
+  closeEvents();
+  outBuf = []; outBytes = 0;
+  pending = { pcm: [], frames: 0 };
+  quietMs = 0; chunkHadSpeech = false; overlapFrames = [];
+  lastCutReason = "pause";
+  report("stream fail: " + why);
+  if (recording) setStatus("live failed (" + why + ") — using chunks", true);
+}
+function cancelStream() {
+  sess++;                             // orphan callbacks
+  outBuf = []; outBytes = 0;
+  jpost("/api/stream/cancel").catch(() => {});
+  closeEvents();
+}
+function flushOut() {
+  if (!outBytes) return;
+  const body = new Uint8Array(outBytes);
+  let o = 0;
+  for (const a of outBuf) { body.set(new Uint8Array(a.buffer), o); o += a.byteLength; }
+  outBuf = []; outBytes = 0; lastFlushAt = performance.now();
+  const my = sess;
+  sendChain = sendChain.then(async () => {   // strictly one upload at a time
+    if (my !== sess || mode !== "stream") return;
+    try {
+      const r = await fetch("/api/stream/audio", {
+        method: "POST", headers: { "Content-Type": "application/octet-stream" }, body });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        throw new Error(d.error || ("http " + r.status));
+      }
+    } catch (e) { if (my === sess) streamFail("upload: " + e.message); }
+  });
+}
+function streamPush(blocks) {
+  for (const f of blocks) {
+    const a = new Int16Array(f.length);
+    for (let i = 0; i < f.length; i++)
+      a[i] = Math.max(-1, Math.min(1, f[i])) * 32767;   // LE on every supported host
+    outBuf.push(a); outBytes += a.byteLength; queuedSamples += a.length;
+  }
+  if (outBytes >= 8000 || performance.now() - lastFlushAt >= 250) flushOut();
+}
+function finishStream() {
+  const my = sess;
+  flushOut();
+  const p = sendChain.then(async () => {
+    if (my !== sess || mode !== "stream") return;      // failed over: chunks took the tail
+    const r = await jpost("/api/stream/finish");
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || ("http " + r.status));
+    if (my !== sess) return;
+    for (const seg of d.segments || []) onSegment(seg); // dupes + pre-Clear dropped inside
+  }).catch(e => setStatus("live finish failed: " + e.message, true))
+    .finally(() => {
+      if (my === sess) closeEvents();
+      if (streamFinishP === p) streamFinishP = null;
+      drainQueue();
+    });
+  streamFinishP = p;
+}
 function onPush(push) {
   if (!recording) return;
-  pending.pcm.push(...push.pcm);
-  pending.frames += push.frames;
-  const ms = (pending.frames / sampleRate) * 1000;
   const loud = push.rms >= SILENCE_RMS;
   if (loud) {
     chunkHadSpeech = true;
     const now = performance.now();            // silence gap preceding this speech
-    if (lastSpeechAt > 0 && now - lastSpeechAt > PARAGRAPH_GAP_MS) gapBeforeNextChunk = true;
+    if (lastSpeechAt > 0 && now - lastSpeechAt > PARAGRAPH_GAP_MS && mode === "chunks")
+      gapBeforeNextChunk = true;
     lastSpeechAt = now;
   }
-  else quietMs += (push.frames / sampleRate) * 1000;
+  if (mode === "stream") { streamPush(push.pcm); return; }
+  pending.pcm.push(...push.pcm);
+  pending.frames += push.frames;
+  const ms = (pending.frames / sampleRate) * 1000;
   if (loud) quietMs = 0;
+  else quietMs += (push.frames / sampleRate) * 1000;
   if (ms >= MAX_CHUNK_MS || (ms >= MIN_CHUNK_MS && quietMs >= SILENCE_MS))
     emitChunk(quietMs >= SILENCE_MS ? "pause" : "max");
 }
+/* test hook: same path as a worklet push (no microphone needed) */
+window.__rambleFeed = arr => {
+  let s = 0;
+  for (let i = 0; i < arr.length; i++) s += arr[i] * arr[i];
+  const rms = arr.length ? Math.sqrt(s / arr.length) : 0;
+  onLevel(rms);
+  onPush({ pcm: [arr], frames: arr.length, rms });
+};
 
 function toWav(blocks, rate) {
   let total = 0;
@@ -499,14 +687,15 @@ function resetQueue() {                      // Clear / Discard / Restore
   resultQueue.length = 0;
   shortStash = ""; pendingBreak = false; lastChunkText = "";
   clearTimeout(stashTimer);
+  if (mode === "stream") streamCutMs = queuedMs();   // drop segments from audio before now
+  liveEl.hidden = true; liveEl.textContent = "";
 }
 function drainQueue() {
   while (resultQueue.length && resultQueue[0] !== undefined) {
     const res = resultQueue.shift();
     if (res) insertChunk(res);
   }
-  if (!resultQueue.length && recording)
-    setStatus(`recording · chunk ${chunkCount} · last ${lastLatency} ms`);
+  if (!resultQueue.length && recording) setStatus(recStatus());
 }
 
 /* ================= typewriter (generation-safe) ========================== */
@@ -925,6 +1114,7 @@ editor.focus();
 offerRestore();
 fetch("/api/status").then(r => r.json()).then(s => {
   const bad = [];
+  streamsOK = !!s.streams;
   if (s.hex !== "ok") bad.push("Hex isn't running — open Hex, Ramble reconnects on its own");
   if (s.opencode !== "ok") { bad.push("OpenCode down (polish disabled)");
     polishBtn.disabled = true; listBtn.disabled = true; }

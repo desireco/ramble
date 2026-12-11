@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 7341
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+HEX_SETTINGS = os.path.expanduser("~/.local/share/hex/settings.json")
 HEX_DISCOVERY = os.path.expanduser("~/.local/share/hex/local-api.json")
 OPENCODE_DISCOVERY = os.path.expanduser("~/.local/state/opencode/service.json")
 POLISH_MODEL = {"providerID": "opencode-go", "id": "gpt-6-luna"}
@@ -31,6 +32,7 @@ LISTIFY_PROMPT = (
 )
 
 _vocab_cache = {"t": 0.0, "data": []}
+_model_cache = {"t": 0.0, "id": None}
 
 
 def _read_json(path):
@@ -71,21 +73,37 @@ def hex_health():
 
 
 def hex_model():
-    """The installed (imported/custom) transcription model.
-    /models returns a bare list; tolerate an object wrapper too."""
+    """The transcription model id, cached 60s. Prefers Hex settings'
+    transcription.model if it is installed per /models; otherwise the
+    imported/custom model, otherwise the first installed one."""
+    now = time.time()
+    if _model_cache["id"] and now - _model_cache["t"] < 60:
+        return _model_cache["id"]
+    chosen = None
     try:
         data = _hex_call("/models", timeout=5)
         models = data if isinstance(data, list) else data.get("models", [])
         installed = [m for m in models if m.get("installed")]
-        # prefer the imported/custom dictation model over stock downloads
-        for m in installed:
-            if m.get("source") == "imported" or str(m.get("id", "")).startswith("custom-"):
-                return m.get("id")
-        for m in installed:
-            return m.get("id")
+        settings = _read_json(HEX_SETTINGS)
+        pref = ((settings or {}).get("transcription") or {}).get("model")
+        if pref and any(m.get("id") == pref for m in installed):
+            chosen = pref
+        if not chosen:
+            for m in installed:
+                if m.get("source") == "imported" or str(m.get("id", "")).startswith("custom-"):
+                    chosen = m.get("id")
+                    break
+        if not chosen and installed:
+            chosen = installed[0].get("id")
     except Exception:
         pass
-    return None
+    if chosen:
+        _model_cache.update(t=now, id=chosen)
+    return chosen
+
+
+def _invalidate_model():
+    _model_cache.update(t=0.0, id=None)
 
 
 def transcribe(wav_bytes):
@@ -98,7 +116,10 @@ def transcribe(wav_bytes):
             data=wav_bytes, timeout=90,
         )
     except urllib.error.HTTPError as e:
-        if "model-not-ready" in e.read().decode(errors="replace"):
+        err = e.read().decode(errors="replace")
+        if "model" in err:
+            _invalidate_model()
+        if "model-not-ready" in err:
             _hex_call(f"/models/{urllib.request.quote(model)}/prepare", timeout=35,
                       method="POST")
             time.sleep(1)

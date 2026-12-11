@@ -94,6 +94,7 @@
   </div>
   <div id="bottom">
     <button id="polishBtn" title="AI cleans up the text — same words, clearer (Alt+P)">Polish</button>
+    <button id="listBtn" title="Turn enumerations into bullet lists (Alt+L)">List</button>
     <button id="revertBtn" hidden title="Undo the last Polish">↺</button>
     <div class="spacer"></div>
     <button id="recBtn" title="Record / pause (also Esc)"></button>
@@ -132,6 +133,7 @@ const $ = id => document.getElementById(id);
 const editor = $("editor"), statusEl = $("status"), wordsEl = $("words");
 const recBtn = $("recBtn"), polishBtn = $("polishBtn"), revertBtn = $("revertBtn");
 const clearBtn = $("clearBtn"), copyBtn = $("copyBtn");
+const listBtn = $("listBtn");
 const waveCv = $("wave"), waveCtx = waveCv.getContext("2d");
 
 /* ================= audible feedback (server-side paplay) ================= */
@@ -647,6 +649,7 @@ document.addEventListener("keydown", e => {
   if (!e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === "p") { e.preventDefault(); polishBtn.click(); }   // Alt+P polish
+  if (k === "l") { e.preventDefault(); listBtn.click(); }     // Alt+L list
   if (k === "x") { e.preventDefault(); clearBtn.click(); }    // Alt+X clear
 });
 
@@ -687,6 +690,7 @@ async function aiPass(btn, endpoint, label) {
   }
 }
 polishBtn.onclick = () => aiPass(polishBtn, "/api/polish", "Polish");
+listBtn.onclick = () => aiPass(listBtn, "/api/listify", "List");
 revertBtn.onclick = () => {
   if (!lastRaw) return;
   replaceDoc(lastRaw.value);
@@ -802,7 +806,7 @@ fetch("/api/status").then(r => r.json()).then(s => {
   const bad = [];
   if (s.hex !== "ok") bad.push("Hex isn't running — open Hex, Ramble reconnects on its own");
   if (s.opencode !== "ok") { bad.push("OpenCode down (polish disabled)");
-    polishBtn.disabled = true; }
+    polishBtn.disabled = true; listBtn.disabled = true; }
   if (bad.length) setStatus(bad.join(" · "), true);
   if (s.hex === "ok")
     startRecording().catch(() => setStatus("press Rec to allow the mic"));

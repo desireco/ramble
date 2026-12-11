@@ -306,6 +306,7 @@ async function waitForDoc(timeoutMs = 4000) {    // contract §3 helper
   const t0 = Date.now();
   while ((resultQueue.length || animating > 0) && Date.now() - t0 < timeoutMs)
     await new Promise(r => setTimeout(r, 80));
+  settleAnimations();                              // timed out mid-reveal: finish it now
 }
 /* ================= vocabulary (client-side, Hex skips it) ================ */
 let vocabRules = [];
@@ -699,26 +700,28 @@ function drainQueue() {
 }
 
 /* ================= typewriter (generation-safe) ========================== */
+const activeTW = new Set();              // fast-forward handles of running reveals
 function typewriter(el, text, gen, done) {
   animating++;
-  let i = 0;
+  let i = 0, over = false;
   const step = Math.max(2, Math.round(text.length / 40));  // ≤ ~40 ticks
+  const end = complete => {
+    if (over) return;
+    over = true; clearInterval(iv); activeTW.delete(ff); animating--;
+    if (complete) { el.textContent = text; setCaretAtEnd(); done(); }
+  };
+  const ff = () => end(gen === docGen);     // finish instantly (unless doc replaced)
+  activeTW.add(ff);
   const iv = setInterval(() => {
-    if (gen !== docGen) {                   // document was replaced → abort
-      clearInterval(iv); animating--; return;
-    }
+    if (gen !== docGen) return end(false);  // document was replaced → abort
     i += step;
     el.textContent = text.slice(0, i);
     setCaretAtEnd();                        // caret ALWAYS rides the tail
-    if (i >= text.length) {
-      clearInterval(iv);
-      el.textContent = text;
-      setCaretAtEnd();
-      animating--;
-      done();
-    }
+    if (i >= text.length) end(true);
   }, 18);
 }
+/* readers (Done/Polish/Restore) must never see a half-typed chunk */
+function settleAnimations() { for (const ff of [...activeTW]) ff(); }
 
 /* ================= chunk insertion (the single writer) =================== */
 const FILLERS = new Set(["um","uh","umm","uhh","er","ah","hmm","erm"]);
@@ -965,7 +968,7 @@ async function deliver({ close }) {
   if (copyBtn.disabled) return;
   report("copy clicked");
   if (recording) { try { stopRecording(); } catch (e) { report("stop err " + e); } }
-  await waitForDoc(1500);                        // animations settle first
+  await waitForDoc(3000);                        // last chunk + animations settle first
   flushStashInstant();                           // consistent with DOM
   const full = rawMd.trim();                     // read AFTER settling
   if (!full) return setStatus("nothing to copy", true);

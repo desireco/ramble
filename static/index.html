@@ -93,7 +93,7 @@
     <div id="scan" hidden></div>
   </div>
   <div id="bottom">
-    <button id="polishBtn" title="AI cleans up the text — same words, clearer (Alt+P)">Polish</button>
+    <button id="polishBtn" title="AI cleans up the text — same words, clearer; selected text only if any (Alt+P)">Polish</button>
     <button id="listBtn" title="Turn enumerations into bullet lists (Alt+L)">List</button>
     <button id="revertBtn" hidden title="Undo the last Polish">↺</button>
     <div class="spacer"></div>
@@ -654,15 +654,27 @@ document.addEventListener("keydown", e => {
 });
 
 /* ================= polish / list / revert ================================ */
-async function aiPass(btn, endpoint, label) {
+async function aiPass(btn, endpoint, label, useSelection = false) {
+  // capture the selection NOW (Polish only), before stopping/awaiting anything
+  let selRange = null, selText = "";
+  if (useSelection) {
+    const s = getSelection();
+    if (s.rangeCount && !s.isCollapsed && editor.contains(s.anchorNode)
+        && editor.contains(s.focusNode) && s.toString().trim()) {
+      selRange = s.getRangeAt(0).cloneRange(); selText = s.toString();
+    }
+  }
   const wasRecording = recording;
   if (recording) stopRecording();
   await waitForDoc();                        // queue + animations settled
   flushStashInstant();                       // DOM-consistent stash flush
+  if (selRange) docGen++;                    // selection path skips replaceDoc: invalidate animations here
   const scan = $("scan");
   scan.hidden = false;
   try {
-    const text = rawMd.trim();
+    if (selRange && !editor.contains(selRange.commonAncestorContainer))
+      throw new Error("selection lost");
+    const text = selRange ? selText.trim() : rawMd.trim();
     if (!text) throw new Error("nothing to " + label.toLowerCase());
     btn.disabled = true;
     btn.textContent = label + "ing…";
@@ -675,8 +687,14 @@ async function aiPass(btn, endpoint, label) {
     if (!r.ok) throw new Error(d.error || ("http " + r.status));
     const out = (d.text || "").trim();
     if (!out) throw new Error("empty response — original kept");
-    lastRaw = { value: rawMd };
-    replaceDoc(out + "\n");                  // caret to end, gen bumped
+    lastRaw = { value: rawMd };              // full doc, so Revert restores everything
+    if (selRange) {                          // replace just the selected range, as plain text
+      selRange.deleteContents();
+      selRange.insertNode(document.createTextNode(out));
+      syncFromDom(); updateWords(); setCaretAtEnd();
+    } else {
+      replaceDoc(out + "\n");                // caret to end, gen bumped
+    }
     revertBtn.hidden = false;
     sndPolish();
     setStatus(label.toLowerCase() + " done");
@@ -689,7 +707,7 @@ async function aiPass(btn, endpoint, label) {
     if (wasRecording) startRecording().catch(() => setStatus("press ● to resume"));
   }
 }
-polishBtn.onclick = () => aiPass(polishBtn, "/api/polish", "Polish");
+polishBtn.onclick = () => aiPass(polishBtn, "/api/polish", "Polish", true);
 listBtn.onclick = () => aiPass(listBtn, "/api/listify", "List");
 revertBtn.onclick = () => {
   if (!lastRaw) return;

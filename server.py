@@ -218,6 +218,16 @@ class Handler(BaseHTTPRequestHandler):
     def _err(self, code, msg):
         self._send(code, {"error": msg})
 
+    def _origin_ok(self):
+        """Reject cross-site/DNS-rebinding requests: only our own page may call."""
+        hosts = (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+        origin = self.headers.get("Origin")
+        ok = self.headers.get("Host") in hosts and (
+            origin is None or origin in tuple("http://" + h for h in hosts))
+        if not ok:
+            self._err(403, "forbidden-origin")
+        return ok
+
     def do_GET(self):
         if self.path in ("/", "/index.html"):
             try:
@@ -232,6 +242,8 @@ class Handler(BaseHTTPRequestHandler):
                 "model": hex_model(),
             })
         elif self.path.startswith("/api/sound"):
+            if not self._origin_ok():
+                return
             # audible feedback: n=open|polish|done (server-side paplay)
             play_sound(self.path.split("n=")[-1].split("&")[0])
             self._send(200, {"ok": True})
@@ -241,6 +253,8 @@ class Handler(BaseHTTPRequestHandler):
             self._err(404, "not-found")
 
     def do_POST(self):
+        if not self._origin_ok():
+            return
         length = int(self.headers.get("Content-Length") or 0)
         if self.path == "/api/transcribe":
             wav = self.rfile.read(length)

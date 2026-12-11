@@ -33,6 +33,8 @@ LISTIFY_PROMPT = (
 
 _vocab_cache = {"t": 0.0, "data": []}
 _model_cache = {"t": 0.0, "id": None}
+TERMINALS = ("alacritty", "kitty", "foot", "ghostty", "wezterm", "konsole",
+             "terminal", "xterm", "tmux")
 
 
 def _read_json(path):
@@ -365,10 +367,22 @@ class Handler(BaseHTTPRequestHandler):
                             capture_output=True, timeout=5)
                 if paste:
                     time.sleep(0.45)   # let focus return to the target window
-                    subprocess.run(["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"],
-                                   timeout=5)
-                    print(f"[{time.strftime('%H:%M:%S')}] pasted into focused "
-                          f"window", flush=True)
+                    cls = ""
+                    try:
+                        aw = subprocess.run(["hyprctl", "activewindow", "-j"],
+                                            capture_output=True, timeout=5
+                                            ).stdout.decode()
+                        cls = (json.loads(aw).get("class") or "").lower()
+                    except Exception:
+                        pass
+                    term = any(t in cls for t in TERMINALS)
+                    keys = (["-M", "ctrl", "-M", "shift", "-k", "v",
+                             "-m", "shift", "-m", "ctrl"] if term
+                            else ["-M", "ctrl", "-k", "v", "-m", "ctrl"])
+                    subprocess.run(["wtype"] + keys, timeout=5)
+                    print(f"[{time.strftime('%H:%M:%S')}] pasted "
+                          f"({'ctrl+shift+v' if term else 'ctrl+v'}) into "
+                          f"class={cls!r}", flush=True)
                 self._send(200, {"ok": True})
             except Exception as e:
                 self._err(502, f"close-failed: {e}")

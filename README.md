@@ -93,7 +93,7 @@ Why a proxy: Hex's API sends no CORS headers (browser can't call it directly) an
 - **Typing mid-document pauses dictation** (● to resume); typing at the very end keeps recording.
 - **Alt+P** Polish — the selection if there is one, else everything (scan-line, recording auto-resumes) · **Alt+L** List (enumerations → bullets) · **↺** Revert (hidden once you edit) · **Alt+X** Clear (two-step). Say "new line" for a paragraph break.
 - **Ctrl+Enter** Done: copy → close → paste into the previously focused window (Ctrl+V, or Ctrl+Shift+V when it's a terminal). **Ctrl+Shift+Enter** copies and keeps the window open. The clipboard is read back to verify, and a notification fires.
-- **✕ / Ctrl+W / Esc Esc** Discard: stop, clear, close without pasting. The first Esc only pauses recording.
+- **Discard** (red button, Ctrl+W, or Esc twice): stop, clear, close without pasting. The first Esc only pauses recording.
 - **Drafts** autosave to localStorage. A discarded draft, or one from a window that died, is offered for restore on the next open (within 24h), placed ahead of anything already dictated. Done clears it.
 - Markdown: dictation inserts plain DOM text (jump-free); Polish/List return rendered markdown (bold/italic/lists). `rawMd` (markdown) is what Done ships.
 

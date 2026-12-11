@@ -63,7 +63,7 @@
   button:disabled { opacity: .45; cursor: default; }
   .spacer { flex: 1; }
   #revertBtn { padding: 7px 10px; font-size: 15px; }
-  #discardBtn { padding: 7px 10px; font-size: 15px; color: var(--dim); }
+  #discardBtn { color: var(--rec); border-color: rgba(243,139,168,.35); }
   #discardBtn:hover { color: var(--rec); border-color: var(--rec); }
   #restore { display: flex; align-items: center; gap: 8px; font-size: 12px;
     color: var(--dim); background: var(--panel); border: 1px solid var(--border);
@@ -103,13 +103,13 @@
     <div id="scan" hidden></div>
   </div>
   <div id="bottom">
-    <button id="discardBtn" title="Discard and close (Ctrl+W) — restorable next time">✕</button>
     <button id="polishBtn" title="AI cleans up the text — same words, clearer; selected text only if any (Alt+P)">Polish</button>
     <button id="listBtn" title="Turn enumerations into bullet lists (Alt+L)">List</button>
     <button id="revertBtn" hidden title="Undo the last Polish">↺</button>
     <div class="spacer"></div>
     <button id="recBtn" title="Record / pause (also Esc)"></button>
     <div class="spacer"></div>
+    <button id="discardBtn" title="Throw away and close without pasting (Ctrl+W, or Esc twice) — restorable next time">Discard</button>
     <button id="clearBtn" title="Erase everything (Alt+X)">Clear</button>
     <button id="copyBtn" title="Copy to clipboard, paste into your last app, and close (Ctrl+Enter) · Ctrl+Shift+Enter = copy &amp; stay">Done</button>
   </div>

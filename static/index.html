@@ -244,7 +244,11 @@ function updateWords() {
     }, 6000);
   }
 }
-editor.addEventListener("input", () => { syncFromDom(); updateWords(); });
+editor.addEventListener("input", () => {
+  syncFromDom(); updateWords();
+  // user edits make Revert unsafe (it would drop them); replaceDoc fires no input
+  lastRaw = null; revertBtn.hidden = true;
+});
 
 async function waitForDoc(timeoutMs = 4000) {    // contract §3 helper
   const t0 = Date.now();

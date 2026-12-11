@@ -2,6 +2,7 @@
 """Ramble — local proxy between the overlay page, Hex's transcription API,
 and OpenCode's generate endpoint. Stdlib only. Tokens stay server-side."""
 
+import base64
 import json
 import os
 import subprocess
@@ -143,7 +144,6 @@ def polish(text, prompt=POLISH_PROMPT):
     disc = _read_json(OPENCODE_DISCOVERY)
     if not disc or not disc.get("url"):
         raise RuntimeError("opencode-down")
-    import base64
     auth = base64.b64encode(f"opencode:{disc['password']}".encode()).decode()
     body = json.dumps({
         "model": POLISH_MODEL,
@@ -410,11 +410,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True})
             except Exception as e:
                 self._err(502, f"resize-failed: {e}")
-        elif self.path == "/api/sound":
-            # audible feedback: n=open|polish|done (server-side paplay)
-            name = self.path.split("n=")[-1].split("&")[0]
-            play_sound(name)
-            self._send(200, {"ok": True})
         elif self.path == "/api/log":
             # client-side beacon: page errors + click trail, lands in server.log
             try:

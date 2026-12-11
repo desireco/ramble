@@ -155,6 +155,7 @@ let rawMd = "";                       // markdown projection of the DOM
 let docGen = 0;                       // bumped by replaceDoc()
 let animating = 0;                    // in-flight typewriter reveals
 let shortStash = "";                  // tiny fragment awaiting the next chunk
+let stashTimer = 0;                   // the one pending stash-flush timer
 
 const escHtml = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;")
                       .replace(/>/g, "&gt;");
@@ -486,7 +487,8 @@ function insertChunk({ text, sentenceEnd, paragraph }) {
   // tiny fragments ("U" split off "UFO" by a fast cut) merge into next chunk
   if (text.replace(/[^A-Za-z0-9]/g, "").length <= 2) {
     shortStash = shortStash ? shortStash + " " + text : text;
-    setTimeout(flushStashToDoc, 2500);       // don't hold it forever
+    clearTimeout(stashTimer);                // only one pending flush
+    stashTimer = setTimeout(flushStashToDoc, 2500);  // don't hold it forever
     return;
   }
   if (shortStash) { text = shortStash + " " + text; shortStash = ""; }
@@ -568,7 +570,7 @@ function flushStashToDoc() {
     const span = document.createElement("span");
     last.appendChild(document.createTextNode(" "));
     last.appendChild(span);
-    typewriter(span, text, true, gen, () => {
+    typewriter(span, text, gen, () => {
       span.replaceWith(span.textContent); syncFromDom(); updateWords();
     });
   } else {

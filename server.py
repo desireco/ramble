@@ -307,16 +307,23 @@ class Handler(BaseHTTPRequestHandler):
                 text = req.get("text") or ""
             except ValueError:
                 return self._err(400, "bad-json")
-            subprocess.run(["wl-copy"], input=text.encode(), check=True)
-            time.sleep(0.15)
-            # read the clipboard back so we can prove what actually landed
-            back = subprocess.run(["wl-paste", "--no-newline"],
-                                  capture_output=True, timeout=5
-                                  ).stdout.decode(errors="replace")
+            try:
+                subprocess.run(["wl-copy"], input=text.encode(), check=True,
+                               timeout=5)
+                time.sleep(0.15)
+                # read the clipboard back so we can prove what actually landed
+                back = subprocess.run(["wl-paste", "--no-newline"],
+                                      capture_output=True, timeout=5
+                                      ).stdout.decode(errors="replace")
+            except Exception as e:
+                return self._err(502, f"copy-failed: {e}")
             words = len(text.split())
             print(f"[{time.strftime('%H:%M:%S')}] copy {len(text)} chars, "
                   f"{words} words, verified={back == text}", flush=True)
-            subprocess.Popen(["notify-send", "Ramble", f"Copied {words} words"])
+            try:
+                subprocess.Popen(["notify-send", "Ramble", f"Copied {words} words"])
+            except Exception:
+                pass
             self._send(200, {"ok": True, "verified": back == text})
         elif self.path.startswith("/api/close"):
             # browsers block window.close() for CLI-opened windows; the

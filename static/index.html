@@ -156,6 +156,7 @@ let docGen = 0;                       // bumped by replaceDoc()
 let animating = 0;                    // in-flight typewriter reveals
 let shortStash = "";                  // tiny fragment awaiting the next chunk
 let stashTimer = 0;                   // the one pending stash-flush timer
+let queueEpoch = 0;                   // bumped by Clear/Discard/Restore: stale results are dropped
 let lastChunkText = "";               // previous inserted chunk (overlap dedupe)
 
 const escHtml = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;")
@@ -420,6 +421,7 @@ async function sendChunk(wav, prevCut = "pause") {
   const t0 = performance.now();
   const paragraph = gapBeforeNextChunk;      // gap measured in onPush
   gapBeforeNextChunk = false;
+  const epoch = queueEpoch;                  // Clear/Discard invalidates us
   resultQueue.push(undefined);               // reserve my order slot
   const slot = resultQueue.length - 1;
   try {
@@ -435,10 +437,12 @@ async function sendChunk(wav, prevCut = "pause") {
         await new Promise(r => setTimeout(r, 1200));
       }
     }
+    if (epoch !== queueEpoch) return;        // queue was cleared: slot is gone
     resultQueue[slot] = {
       text: applyVocab((d.text || "").trim()), sentenceEnd, paragraph, prevCut,
     };
   } catch (e) {
+    if (epoch !== queueEpoch) return;
     resultQueue[slot] = false;               // failed after retry: skip, keep order
     setStatus("Hex missed a chunk — keep talking, it resumes automatically", true);
   }
@@ -446,6 +450,12 @@ async function sendChunk(wav, prevCut = "pause") {
   drainQueue();
 }
 
+function resetQueue() {                      // Clear / Discard / Restore
+  queueEpoch++;
+  resultQueue.length = 0;
+  shortStash = ""; pendingBreak = false; lastChunkText = "";
+  clearTimeout(stashTimer);
+}
 function drainQueue() {
   while (resultQueue.length && resultQueue[0] !== undefined) {
     const res = resultQueue.shift();
@@ -676,7 +686,7 @@ clearBtn.onclick = () => {
     setTimeout(() => (clearBtn.textContent = "Clear"), 2000);
     return;
   }
-  shortStash = "";
+  resetQueue();                                  // drop in-flight chunks too
   replaceDoc("", { caretAtEnd: false });
   editor.focus(); setCaretAtEnd();
   lastRaw = null; revertBtn.hidden = true;

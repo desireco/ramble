@@ -261,8 +261,10 @@ class Handler(BaseHTTPRequestHandler):
             if not wav:
                 return self._err(400, "empty-body")
             try:
+                t0 = time.time()
                 text = transcribe(wav)
-                print(f"[{time.strftime('%H:%M:%S')}] chunk {len(wav)}B -> {text!r}",
+                print(f"[{time.strftime('%H:%M:%S')}] chunk {len(wav)}B -> "
+                      f"{len(text)} chars in {int((time.time() - t0) * 1000)}ms",
                       flush=True)
                 self._send(200, {"text": text})
             except urllib.error.HTTPError as e:
@@ -313,8 +315,7 @@ class Handler(BaseHTTPRequestHandler):
                                   ).stdout.decode(errors="replace")
             words = len(text.split())
             print(f"[{time.strftime('%H:%M:%S')}] copy {len(text)} chars, "
-                  f"{words} words, verified={back == text} "
-                  f"head={text[:60]!r}", flush=True)
+                  f"{words} words, verified={back == text}", flush=True)
             subprocess.Popen(["notify-send", "Ramble", f"Copied {words} words"])
             self._send(200, {"ok": True, "verified": back == text})
         elif self.path.startswith("/api/close"):

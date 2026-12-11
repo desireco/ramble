@@ -244,10 +244,23 @@ function updateWords() {
     }, 6000);
   }
 }
-editor.addEventListener("input", () => {
+function caretAtDocEnd() {
+  const sel = getSelection();
+  if (!sel.rangeCount || !sel.isCollapsed || !editor.contains(sel.focusNode)) return true;
+  const r = document.createRange();
+  r.selectNodeContents(editor);
+  r.setStart(sel.focusNode, sel.focusOffset);
+  return r.toString().trim() === "";
+}
+editor.addEventListener("input", e => {
   syncFromDom(); updateWords();
   // user edits make Revert unsafe (it would drop them); replaceDoc fires no input
   lastRaw = null; revertBtn.hidden = true;
+  // typing mid-document pauses dictation (it would append at the tail)
+  if (recording && /^(insert|delete)/.test(e.inputType || "") && !caretAtDocEnd()) {
+    stopRecording();
+    setStatus("paused while you edit — ● to resume");
+  }
 });
 
 async function waitForDoc(timeoutMs = 4000) {    // contract §3 helper

@@ -156,6 +156,7 @@ let docGen = 0;                       // bumped by replaceDoc()
 let animating = 0;                    // in-flight typewriter reveals
 let shortStash = "";                  // tiny fragment awaiting the next chunk
 let stashTimer = 0;                   // the one pending stash-flush timer
+let lastChunkText = "";               // previous inserted chunk (overlap dedupe)
 
 const escHtml = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;")
                       .replace(/>/g, "&gt;");
@@ -316,6 +317,7 @@ let pending = { pcm: [], frames: 0 };
 let quietMs = 0, chunkHadSpeech = false, lastCutWasPause = false;
 let lastSpeechAt = 0, overlapFrames = [];
 let gapBeforeNextChunk = false;  // long silence preceded the pending speech → paragraph
+let lastCutReason = "pause";     // how the previous chunk boundary was cut
 const resultQueue = [];      // order slots: undefined=in-flight, false=failed
 let chunkCount = 0, lastLatency = 0;
 let lastRaw = null;          // pre-AI-pass snapshot for Revert
@@ -340,6 +342,7 @@ async function startRecording() {
   audioCtx.createMediaStreamSource(stream).connect(node);
   pending = { pcm: [], frames: 0 };
   quietMs = 0; chunkHadSpeech = false; overlapFrames = [];
+  lastCutReason = "pause";            // fresh capture: no audio overlap to dedupe
   recording = true;
   recBtn.classList.add("recording");
   setStatus("recording…");
@@ -406,10 +409,12 @@ function emitChunk(reason = "pause") {
   pending = { pcm: [], frames: 0 };
   quietMs = 0; chunkHadSpeech = false;
   lastCutWasPause = wasPause;
-  if (wav) sendChunk(wav);
+  const prevCut = lastCutReason;         // reason for the boundary our leading overlap came from
+  lastCutReason = reason;
+  if (wav) sendChunk(wav, prevCut);
 }
 
-async function sendChunk(wav) {
+async function sendChunk(wav, prevCut = "pause") {
   chunkCount++;
   const sentenceEnd = lastCutWasPause;       // captured at cut time
   const t0 = performance.now();
@@ -431,7 +436,7 @@ async function sendChunk(wav) {
       }
     }
     resultQueue[slot] = {
-      text: applyVocab((d.text || "").trim()), sentenceEnd, paragraph,
+      text: applyVocab((d.text || "").trim()), sentenceEnd, paragraph, prevCut,
     };
   } catch (e) {
     resultQueue[slot] = false;               // failed after retry: skip, keep order
@@ -479,7 +484,21 @@ const ENUM_RE = new RegExp(
   + "|finally|number\\s+(?:one|two|three|four|five|six|seven|eight|nine|ten"
   + "|\\d+))\\b[,\\s]*", "i");
 
-function insertChunk({ text, sentenceEnd, paragraph }) {
+/* overlap dedupe: chunks carry 300ms of the previous audio, so after a forced
+   ("max") cut the boundary word is often transcribed twice. Drop 1-3 leading
+   words that repeat the previous chunk's tail; never the whole chunk. */
+const normW = w => w.toLowerCase().replace(/[^a-z0-9']/g, "");
+function dedupeOverlap(text, prev) {
+  const pw = prev.split(/\s+/).map(normW).filter(Boolean);
+  const nw = text.split(/\s+/);
+  for (let k = Math.min(3, pw.length, nw.length - 1); k >= 1; k--) {
+    const head = nw.slice(0, k).map(normW);
+    if (head.every(Boolean) && head.join(" ") === pw.slice(-k).join(" "))
+      return nw.slice(k).join(" ");
+  }
+  return text;
+}
+function insertChunk({ text, sentenceEnd, paragraph, prevCut }) {
   if (!text) return;
   // "new line" said earlier → this chunk starts a fresh paragraph
   paragraph = paragraph || pendingBreak;
@@ -490,6 +509,9 @@ function insertChunk({ text, sentenceEnd, paragraph }) {
     .filter(w => !FILLERS.has(w.toLowerCase().replace(/[.,!?;:]+$/, "")));
   if (!meaningful.length) return;
   if (meaningful.length !== words.length) text = meaningful.join(" ");
+  const tail = text;
+  if (prevCut === "max" && lastChunkText) text = dedupeOverlap(text, lastChunkText);
+  lastChunkText = tail;
   // tiny fragments ("U" split off "UFO" by a fast cut) merge into next chunk
   if (text.replace(/[^A-Za-z0-9]/g, "").length <= 2) {
     shortStash = shortStash ? shortStash + " " + text : text;

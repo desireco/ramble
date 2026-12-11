@@ -520,7 +520,7 @@ function insertChunk({ text, sentenceEnd, paragraph }) {
     const last = editor.lastElementChild;
     const canJoin = !paragraph && last && last.tagName === "P";
     if (canJoin) {
-      const joinSpace = !/\s$/.test(last.textContent) ? " " : "";
+      const joinSpace = last.textContent && !/\s$/.test(last.textContent) ? " " : "";
       const span = document.createElement("span");
       last.appendChild(document.createTextNode(joinSpace));
       last.appendChild(span);

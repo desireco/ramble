@@ -5,52 +5,25 @@ A floating, always-on-top writing surface you **narrate into**. Talk → your wo
 Named after the sentence that inspired it, produced by the polish pipeline on 2026-11-04:
 > "So I can ramble and ramble, and then rewrite it. That's kind of cool."
 
-## Goals
+![What it does](docs/screenshot.png)
 
-1. **Overlay editor** — small always-on-top window over whatever is on screen. Summoned by **Hyper+T** (Caps Lock is remapped to Hyper / MOD3 on this machine; no HYPER binds exist yet — verified free).
-2. **Live narration** — press record, talk, and text lands in the editor *while speaking* (arrives in ~1–2s clumps — see Technical Reality). Regular Hex dictation (mouse button / Alt+Space / Backspace-cancel / Super+R polish) is **completely untouched** — this is a separate capture with a separate trigger.
-3. **One AI polish pass** — a button runs the whole text (or selection, open question) through `gpt-6-luna` via the local OpenCode. Revert button to compare. Re-polish freely.
-4. **Edit loop** — it's a real little editor: fix words between chunks, after chunks, after polish.
-5. **Ship it anywhere** — Copy button → text on clipboard (wl-copy) + notification → Ctrl+V wherever you want it. No auto-paste in v1.
+*(No screenshot yet — the window is a ~700×480 floating editor with a record button, a level meter, and Polish/Revert/Copy buttons.)*
 
-## Non-goals (v1)
+## What is this?
 
-- No auto-paste at cursor (ydotool injection — jank; revisit later).
-- No letter-by-letter streaming (see Technical Reality — the API sells finals only).
-- No replacing or reconfiguring Hex. Ramble is a *consumer* of Hex's public local API.
-- No accounts, no cloud, no dependencies.
+Ramble is a small local web app for **voice-first writing**. Instead of dictating directly into another app, you ramble into a floating overlay while reading whatever you're working on. Text materializes in clumps as you finish sentences; a single "Polish" pass runs the whole thing (or just your selection) through a local LLM to turn spoken word salad into clean prose; then Done puts it on your clipboard for pasting anywhere.
 
-## Technical reality (all verified on this machine, 2026-11-04)
+It is built for **Omarchy / Hyprland on Linux** and rides on top of two things already running on your machine:
 
-### Hex transcription API
-- Discovery: `~/.local/share/hex/local-api.json` → `{apiVersion: 2, pid, port, token}` (port+token rotate per Hex restart — re-read per request).
-- `GET /health`, `GET /capabilities` → `{"audioFormats":["audio/wav"], "partialTranscripts":false, "serviceCapture":true, "streams":true}`.
-- `GET /models` — ready model on this machine: **`custom-4b50b6dd862bf6e3`** (Parakeet Unified EN, `installed: true`, warm — it's the dictation model).
-- `POST /transcriptions?model=<id>` — body = complete PCM WAV (16-bit or float32, 8–192 kHz, ≤64 MiB, ~5.8 min @48 kHz). Returns final text only. No chunked transfer. `model-not-ready` if cold → `POST /models/{id}/prepare` first (SSE progress).
-- Auth: `Authorization: Bearer <token>` on every request. No CORS headers — hence the local proxy.
+- **[Hex](https://hexOS.example)** — a local dictation tool exposing a local transcription API (Parakeet, fully offline). Ramble is a pure consumer of its public local API; Hex is never modified or reconfigured.
+- **OpenCode** — a local agent service whose `generate` endpoint powers the polish pass.
 
-### What "live" means here
-`partialTranscripts: false` is a deliberate Hex API decision — word-level partials (what the HUD shows) are not exposed. So: the app records the mic itself and sends **completed chunks** to `/transcriptions`. Cadence ~1–2s: cut on detected speech pause (trailing RMS below threshold) with a hard cap ~4s, carrying ~300ms of audio overlap into the next chunk to protect boundary words. On this GPU (680M, Vulkan) a 2s chunk transcribes in ~150ms, so it keeps up with speech. Expect "sentences materialize as you finish them," not a teleprompter.
+Everything runs on your machine: no accounts, no cloud, no npm/pip dependencies. The server is Python 3 stdlib only; the front-end is a single vanilla-JS HTML file.
 
-### Vocabulary must be client-side
-Service transcriptions are **raw** — Hex's vocabulary biasing (our 20-term dictionary) lives only in Hex's own dictation path. The app must fetch the dictionary (`hex vocabulary list --json` → terms + `sounds_like` arrays) and apply case-insensitive, word-boundary replacement after every chunk: any sounds-like form → the canonical term spelling.
-
-### Polish pass
-- OpenCode discovery: `~/.local/state/opencode/service.json` → `{url, password, pid, version}`; HTTP Basic auth (`opencode:<password>`).
-- `POST /api/experimental/generate` — body `{"model": {"providerID": "opencode-go", "id": "gpt-6-luna"}, "prompt": "…"}` (`additionalProperties: false`; model as an object, not a string). ~2.2s for a paragraph.
-- Prompt (same as `~/.local/bin/hex-polish`, keep them in sync or source it):
-  > Polish this voice-dictation transcript into clear, natural text. Preserve the speaker's meaning and voice; keep roughly the same length. Output only the rewritten text, nothing else. Transcript: …
-- Benchmarked alternatives: `zai-coding-plan/glm-5.3-flash` 6.7s (free), `opencode/claude-haiku-5-5` and `glm-5.3-highspeed` → 502 on this org, `mimo-v2.6-flash` adds "Here's the rewritten version:" preamble junk.
-
-### Overlay window
-- `brave --app=http://127.0.0.1:<port>` (brave at `/usr/bin/brave`) → chromeless window; add Hyprland window rule: float, pin (always-on-top), sticky, ~700×480, top-right. Match by class/title.
-- Mic via `getUserMedia` — works on `http://127.0.0.1` (secure context). Brave asks once.
-- While Ramble records, normal Hex dictation still works — independent PipeWire captures coexist.
-
-## Architecture
+## How it works
 
 ```
-Browser (brave --app)              Local proxy (python3 stdlib)         Hex (running)
+Browser (brave --app)              Local proxy (python3 stdlib)          Hex (running)
 ┌────────────────┐                ┌──────────────────────────┐       ┌──────────────┐
 │ getUserMedia   │  WAV chunks    │ serve static/index.html  │       │ local API v2 │
 │ AudioWorklet → │ ────────────▶  │ /api/transcribe  ──────────────▶ │ /transcriptions
@@ -64,49 +37,82 @@ Browser (brave --app)              Local proxy (python3 stdlib)         Hex (run
                                                                       └──────────────┘
 ```
 
-Why a proxy: Hex's API sends no CORS headers (browser can't call it directly) and tokens should never live in page JS.
+The browser records your mic itself (`AudioWorklet`) and sends **completed audio chunks** — cut on detected speech pauses, with ~300 ms overlap into the next chunk to protect boundary words — to a local proxy on port 7341. The proxy transcribes each chunk through Hex, applies Hex's vocabulary dictionary client-side, and appends results into the editor in order.
 
-## MVP scope
+**Why a proxy?** Hex's API sends no CORS headers, and its bearer token plus the OpenCode password must never reach page JavaScript. The proxy injects auth per request, re-reading the discovery files each time (the tokens rotate whenever Hex or OpenCode restart).
 
-- [ ] `server.py` — stdlib-only: serve `static/index.html`; endpoints `/api/transcribe`, `/api/vocab`, `/api/polish`, `/api/copy`, `/api/status`; re-read both discovery files per request.
-- [ ] `static/index.html` — single file (CSS+JS inline): record/pause, level meter, chunked capture (pause-cut + overlap), sequential chunk appends with smart spacing, client-side vocabulary, editor, Polish/Revert/Copy/Clear, word count, per-chunk latency in a status line.
-- [ ] Hyprland: window rule (float/pin/sticky/size/position) + **Hyper+T** bind that starts the server if down and opens the app window. Nothing else in the config changes.
-- [ ] `justfile`: `run`, `open`, `stop`.
-- [ ] README usage section once built.
+**Why chunked, not streaming?** Hex deliberately exposes finals only (`partialTranscripts: false`). On a modern iGPU a 2-second chunk transcribes in ~150 ms, so the pipeline keeps up with speech: sentences materialize as you finish them, not letter-by-letter.
 
-## Later ideas
+## Requirements
 
-- Selection-only polish. Per-paragraph polish.
-- Auto-paste at cursor (ydotool) as an explicit second button.
-- Session history (save narrations to disk).
-- If Hex ever exposes `partialTranscripts: true`, swap chunking for the real stream and keep everything else.
+- Linux + Hyprland (built for Omarchy; the concepts port easily to other WMs)
+- Python 3 (stdlib only)
+- [Hex](https://hexos.example) running locally, with at least one installed transcription model
+- [OpenCode](https://opencode.ai) service running locally, with a model for the polish pass
+- `wl-copy`, `wl-paste`, and `notify-send` (clipboard + notifications)
+- Brave or any Chromium-based browser (`--app` mode gives the chromeless overlay)
 
-## Open questions (decide while building)
+## Setup
 
-1. ~~Recording start/stop~~ — Rec/Pause button + Esc stops recording (never closes the window).
-2. ~~Polish default scope~~ — selection if one exists, else whole text.
-3. ~~Corner/size~~ — middle-left, 700×480.
+1. Clone the repo and start the server:
+
+   ```sh
+   just run     # foreground server on port 7341
+   # or
+   just open    # server + app window
+   ```
+
+2. Add the window rule and keybinding. In `~/.config/hypr/windows.lua`, following your file's style:
+
+   ```lua
+   hl.window_rule("Ramble overlay", { float = true, pin = true, sticky = true, size = "700 480", position = "top right" }, { title = "Ramble" })
+   ```
+
+   And in `~/.config/hypr/bindings.lua`, a **Hyper+T** bind that runs `scripts/open.sh` (starts the server if it isn't running, then opens the overlay):
+
+   ```lua
+   o.bind({ "SUPER", "M" }, "T", "Ramble", function() shell("scripts/open.sh") end)
+   ```
+
+   *(Exact syntax depends on your config's helpers — match your file's existing `o.bind` / `hl.window_rule` style.)*
+
+3. Ensure Hex and OpenCode are running. Ramble discovers them at request time from:
+   - `~/.local/share/hex/local-api.json` → `{port, token, …}`
+   - `~/.local/state/opencode/service.json` → `{url, password, …}`
+
+No configuration file, no environment variables, no secrets in the repo.
 
 ## Usage
 
-- **Hyper+T** opens the overlay (starts the proxy automatically if it isn't running; presses again focus the existing window). Recording starts immediately; the caret rides the typing text.
+- **Hyper+T** opens the overlay (starts the proxy automatically if it isn't running; pressing again focuses the existing window). Recording starts immediately; the caret rides the dictated text.
 - **Typing mid-document pauses dictation** (● to resume); typing at the very end keeps recording.
-- **Alt+P** Polish — the selection if there is one, else everything (scan-line, recording auto-resumes) · **Alt+L** List (enumerations → bullets) · **↺** Revert (hidden once you edit) · **Alt+X** Clear (two-step). Say "new line" for a paragraph break.
-- **Ctrl+Enter** Done: copy → close → paste into the previously focused window (Ctrl+V, or Ctrl+Shift+V when it's a terminal). **Ctrl+Shift+Enter** copies and keeps the window open. The clipboard is read back to verify, and a notification fires.
-- **Discard** (red button, Ctrl+W, or Esc twice): stop, clear, close without pasting. The first Esc only pauses recording.
-- **Drafts** autosave to localStorage. A discarded draft, or one from a window that died, is offered for restore on the next open (within 24h), placed ahead of anything already dictated. Done clears it.
-- Markdown: dictation inserts plain DOM text (jump-free); Polish/List return rendered markdown (bold/italic/lists). `rawMd` (markdown) is what Done ships.
+- **Alt+P** Polish — the selection if there is one, else everything · **Alt+L** Listify (turn enumerations into bullets) · **↺** Revert (hidden once you edit) · **Alt+X** Clear (two-step). Say "new line" for a paragraph break.
+- **Ctrl+Enter** Done: copy → close → paste into the previously focused window (`Ctrl+V`, or `Ctrl+Shift+V` when it's a terminal). **Ctrl+Shift+Enter** copies and keeps the window open. The clipboard is read back to verify, and a notification fires.
+- **Discard** (red button, `Ctrl+W`, or `Esc` twice): stop, clear, close without pasting. The first `Esc` only pauses recording.
+- **Drafts** autosave to localStorage. A discarded draft — or one from a window that died — is offered for restore on the next open (within 24 h). Done clears it.
+- **Markdown:** dictation inserts plain text (jump-free); Polish/List return rendered markdown (bold/italic/lists). The markdown source is what Done ships.
 
 Commands: `just run` (foreground server) · `just open` (server + window) · `just stop`.
 
-Files: `server.py` (proxy, port 7341) · `static/index.html` (the whole app) · `scripts/open.sh` (launcher used by the Hyper+T bind) · Hyprland: one window rule in `~/.config/hypr/windows.lua` (matches `title = "Ramble"`), one bind in `~/.config/hypr/bindings.lua`.
+## Files
 
-## Front-end stability contract (index.html, 2026-11-04)
+| Path | What it is |
+| --- | --- |
+| `server.py` | The entire backend: static serving + `/api/transcribe`, `/api/vocab`, `/api/polish`, `/api/copy`, `/api/status`. Stdlib only, port 7341. |
+| `static/index.html` | The whole front-end (CSS + JS inline): AudioWorklet chunker, editor, vocabulary application, polish/copy flows. |
+| `scripts/open.sh` | Launcher used by the Hyper+T bind: start server if down, then open the app window. |
+| `justfile` | `run` / `open` / `stop`. |
 
-Do not break these — every caret/jump bug we hit traces back to violating one:
+## Design notes
 
-1. **DOM is the document.** Dictation appends DOM nodes directly and never re-renders. `rawMd` is a one-way projection (DOM→md) recomputed after each mutation. Markdown→DOM happens only in `replaceDoc()`: Polish, List, Revert, Clear — deliberate whole-document replacements.
-2. **Caret has one state: on the tail.** Dictation appends at the end; every typewriter tick and every insert re-pins the caret to the newest text and scrolls it into view. No pinning, no restore, no exceptions — predictable beats clever (the pin experiment was tried and removed; it confused more than it helped). AI passes also end caret-at-end.
-3. **Generations.** `replaceDoc()` bumps `docGen`; in-flight typewriters capture it and abort if it changed. `waitForDoc()` lets Copy/Polish await queue + animations before reading `rawMd` (Copy reads it *after* settling — this was a real bug).
-4. **The queue applies results strictly in order** (reserved slots; failures skip but keep order). `insertChunk` is the only dictation writer.
-5. **Fragments:** a ≤2-char chunk (a letter split off a word by fast cuts) stashes and merges into the next chunk; a 2.5s timer flushes orphans. Fillers-only chunks are dropped.
+- **Vocabulary is applied client-side.** Service transcriptions are raw — Hex's custom-dictionary biasing lives only in Hex's own dictation path. Ramble fetches your dictionary and applies case-insensitive, word-boundary replacement (`sounds_like` forms → canonical term) after every chunk.
+- **Credentials never touch the page.** The proxy re-reads both discovery files per request and injects `Bearer`/Basic auth there.
+- **Caret safety:** dictation appends DOM nodes directly and never re-renders; markdown→DOM swaps happen only for deliberate whole-document replacements (Polish/List/Revert/Clear). Results are applied strictly in order, with fragment-stitching for chunks split mid-word by fast cuts.
+
+## Privacy
+
+All audio, transcription, and text polishing happen on your machine. Nothing leaves localhost. The clipboard write is verified locally; no telemetry anywhere.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -3,6 +3,7 @@
 and OpenCode's generate endpoint. Stdlib only. Tokens stay server-side."""
 
 import base64
+import http.client
 import json
 import os
 import subprocess
@@ -223,6 +224,89 @@ SOUNDS = {
 }
 
 
+# ---- Hex live streams (/streams) -------------------------------------------
+_stream = None                      # {id, ownerToken, port, token, partials}
+_stream_lock = threading.Lock()
+
+
+def _log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def _hex_stream_req(method, path, body=b"", headers=None, timeout=30, st=None):
+    """One request to Hex with its own connection. Returns (status, bytes).
+    Uses the held stream's port/token when given, else fresh discovery."""
+    if st is None:
+        disc = _read_json(HEX_DISCOVERY)
+        if not disc:
+            raise RuntimeError("hex-down")
+        port, token = disc["port"], disc.get("token")
+    else:
+        port, token = st["port"], st["token"]
+    h = {"Authorization": "Bearer " + str(token or ""),
+         "Content-Length": str(len(body))}
+    if st is not None:
+        h["X-Hex-Stream-Token"] = st["ownerToken"]
+    h.update(headers or {})
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        c.request(method, path, body=body, headers=h)
+        r = c.getresponse()
+        return r.status, r.read()
+    finally:
+        c.close()
+
+
+def _hex_code(status, body):
+    try:
+        return json.loads(body).get("code") or f"hex-{status}"
+    except Exception:
+        return f"hex-{status}"
+
+
+def _stream_get():
+    with _stream_lock:
+        return _stream
+
+
+def _stream_drop(st):
+    global _stream
+    with _stream_lock:
+        if _stream is st:
+            _stream = None
+
+
+def stream_cancel_held():
+    """Cancel + forget whatever stream the proxy holds. Never raises."""
+    global _stream
+    with _stream_lock:
+        st, _stream = _stream, None
+    if st:
+        try:
+            _hex_stream_req("POST", f"/streams/{st['id']}/cancel", st=st, timeout=5)
+        except Exception:
+            pass
+        _log(f"stream {st['id']} cancel (partials={st['partials']})")
+
+
+def hex_streams_capable():
+    try:
+        disc = _read_json(HEX_DISCOVERY)
+        if not disc:
+            return False
+        c = http.client.HTTPConnection("127.0.0.1", disc["port"], timeout=3)
+        try:
+            c.request("GET", "/capabilities",
+                      headers={"Authorization": "Bearer " + str(disc.get("token") or "")})
+            r = c.getresponse()
+            data = json.loads(r.read())
+        finally:
+            c.close()
+        return bool(data.get("streams")) if r.status == 200 else False
+    except Exception:
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -263,7 +347,12 @@ class Handler(BaseHTTPRequestHandler):
                 "hex": hex_health(),
                 "opencode": opencode_health(),
                 "model": hex_model(),
+                "streams": hex_streams_capable(),
             })
+        elif self.path == "/api/stream/events":
+            if not self._origin_ok():
+                return
+            self._stream_events()
         elif self.path.startswith("/api/sound"):
             if not self._origin_ok():
                 return
@@ -418,8 +507,129 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             self._send(200, {"ok": True})
+        elif self.path.startswith("/api/stream/"):
+            self._stream_post(length)
         else:
             self._err(404, "not-found")
+
+    # ---- /api/stream/* ----------------------------------------------------
+    def _stream_post(self, length):
+        global _stream
+        body = self.rfile.read(length) if length else b""
+        action = self.path[len("/api/stream/"):]
+        if action == "start":
+            stream_cancel_held()
+            try:
+                disc = _read_json(HEX_DISCOVERY)
+                if not disc:
+                    return self._err(503, "hex-down")
+                st, out = _hex_stream_req(
+                    "POST", "/streams",
+                    json.dumps({"sampleFormat": "s16le", "sampleRate": 16000}).encode(),
+                    {"Content-Type": "application/json"}, timeout=30)
+            except RuntimeError as e:
+                return self._err(503, str(e))
+            except Exception as e:
+                return self._err(502, f"stream-start-failed: {type(e).__name__}")
+            if st not in (200, 201):
+                return self._err(st, _hex_code(st, out))
+            try:
+                info = json.loads(out)
+                held = {"id": info["id"], "ownerToken": info["ownerToken"],
+                        "port": disc["port"], "token": disc.get("token"),
+                        "partials": bool(info.get("partials"))}
+            except Exception:
+                return self._err(502, "hex-bad-stream-reply")
+            with _stream_lock:
+                _stream = held
+            _log(f"stream {held['id']} start (partials={held['partials']})")
+            self._send(200, {"ok": True, "partials": held["partials"],
+                             "model": info.get("model")})
+            return
+        st = _stream_get()
+        if action == "cancel":
+            stream_cancel_held()
+            return self._send(200, {"ok": True})
+        if not st:
+            return self._err(409, "no-stream")
+        if action == "audio":
+            try:
+                code, out = _hex_stream_req(
+                    "POST", f"/streams/{st['id']}/audio", body,
+                    {"Content-Type": "application/octet-stream"}, st=st, timeout=15)
+            except Exception as e:
+                return self._err(502, f"stream-audio-failed: {type(e).__name__}")
+            if code in (200, 204):
+                return self._send(200, {"ok": True})
+            err = _hex_code(code, out)
+            if err in ("lease-expired", "not-found"):
+                _stream_drop(st)
+            self._err(code, err)
+        elif action == "finish":
+            try:
+                code, out = _hex_stream_req(
+                    "POST", f"/streams/{st['id']}/finish", st=st, timeout=130)
+            except Exception as e:
+                _stream_drop(st)
+                return self._err(502, f"stream-finish-failed: {type(e).__name__}")
+            _stream_drop(st)
+            if code != 200:
+                return self._err(code, _hex_code(code, out))
+            try:
+                j = json.loads(out)
+                _log(f"stream {st['id']} finish (partials={st['partials']}, "
+                     f"{len(j.get('text') or '')} chars, {j.get('durationMs')}ms)")
+            except Exception:
+                pass
+            self._send(200, None, raw=out)
+        else:
+            self._err(404, "not-found")
+
+    def _stream_events(self):
+        """Relay Hex's SSE to the browser until it ends or the client leaves."""
+        self.close_connection = True
+        st = _stream_get()
+        if not st:
+            return self._err(409, "no-stream")
+        conn = http.client.HTTPConnection("127.0.0.1", st["port"], timeout=40)
+        try:
+            try:
+                conn.request("GET", f"/streams/{st['id']}/events", headers={
+                    "Authorization": "Bearer " + str(st["token"] or ""),
+                    "X-Hex-Stream-Token": st["ownerToken"],
+                    "Accept": "text/event-stream"})
+                r = conn.getresponse()
+            except Exception as e:
+                return self._err(502, f"stream-events-failed: {type(e).__name__}")
+            if r.status != 200:
+                return self._err(r.status, _hex_code(r.status, r.read()))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+            try:
+                while True:
+                    line = r.readline()
+                    if not line:
+                        break
+                    self.wfile.write(line)
+                    self.wfile.flush()
+                    if line.startswith(b"data:"):
+                        try:
+                            t = json.loads(line[5:]).get("type")
+                        except Exception:
+                            t = None
+                        if t in ("final", "cancelled", "error"):
+                            # flush the trailing blank line, then stop
+                            self.wfile.write(b"\n")
+                            self.wfile.flush()
+                            break
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                pass
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
